@@ -1,0 +1,6 @@
+{
+  "light": "your-fast-model-id",
+  "standard": "your-balanced-model-id",
+  "heavy": "your-high-accuracy-model-id",
+  "escalation": "your-escalation-model-id"
+}
