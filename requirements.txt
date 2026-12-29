@@ -1,0 +1,13 @@
+# Core Python dependencies for math2md (Python 3.10+)
+pymupdf>=1.24.0
+pytest>=8.0.0
+
+# Optional external tools (install separately as needed):
+# - MinerU 2.5 (local GPU layout + formula VLM for Stage 1 --backend mineru):
+#     https://github.com/opendatalab/MinerU
+# - Pandoc or LaTeXML (deterministic TeX fast path for Stage 1 --backend tex):
+#     https://pandoc.org/  |  https://math.nist.gov/~BMiller/LaTeXML/
+# - LLM CLI runner for Stage 1 vision & Stage 3 (choose one):
+#     * Gemini CLI (default; requires Node.js / npm): npm install -g @google/gemini-cli
+#     * Antigravity CLI (no Node.js required):        --runner agy  (or MATH2MD_RUNNER=agy)
+#     * Any stdin-compatible CLI:                     --runner custom --llm-cmd "<cmd>"
