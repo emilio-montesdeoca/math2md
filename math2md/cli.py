@@ -530,7 +530,11 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--status", choices=["raw", "auto-checked", "statements-verified", "full-verified"], default=None, help="Override qa_status.")
     pa.add_argument("--reviewer", default=None, help="Override reviewer name.")
     pa.add_argument("--notes", default=None, help="Override sign-off notes.")
-    pa.add_argument("--force", action="store_true", help="Bypass SHA-256 mismatch checks.")
+    pa.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass SHA-256, patch/decision consistency, and post-edit Stage 4 hard-gate checks.",
+    )
 
     return p
 

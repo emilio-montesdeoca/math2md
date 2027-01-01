@@ -25,6 +25,7 @@ from math2md.contracts import (
     sha256_text,
     utc_now_iso,
     write_json,
+    write_text_atomic,
 )
 from math2md.gemini_cli import (
     GeminiCLIError,
@@ -836,7 +837,7 @@ def run_stage3(args: argparse.Namespace) -> Stage3ReconstructLog | None:
                     flush=True,
                 )
                 clean_text = deterministic_normalize_tex_chunk(raw_text)
-                clean_path.write_text(clean_text, encoding="utf-8", newline="\n")
+                write_text_atomic(clean_path, clean_text)
                 recorded_model = "deterministic-no-llm"
                 recorded_routing = None
             else:
@@ -863,7 +864,7 @@ def run_stage3(args: argparse.Namespace) -> Stage3ReconstructLog | None:
                 except GeminiCLIError as exc:
                     raise SystemExit(str(exc)) from exc
                 clean_text = res.text.replace("\r\n", "\n").strip() + "\n"
-                clean_path.write_text(clean_text, encoding="utf-8", newline="\n")
+                write_text_atomic(clean_path, clean_text)
                 retries_used = res.retries_used
                 recorded_model = res.effective_model
                 recorded_routing = routing_dict
@@ -929,8 +930,7 @@ def run_stage3(args: argparse.Namespace) -> Stage3ReconstructLog | None:
 
     final_md = f"{frontmatter}\n\n{body}\n\n{footer}\n"
     out_md_path = Path(args.out) if args.out else (work_root / "stage3_clean.md")
-    out_md_path.parent.mkdir(parents=True, exist_ok=True)
-    out_md_path.write_text(final_md, encoding="utf-8", newline="\n")
+    write_text_atomic(out_md_path, final_md)
 
     log = Stage3ReconstructLog(
         citekey=args.citekey,

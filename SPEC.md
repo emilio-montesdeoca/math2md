@@ -54,7 +54,10 @@ to `"raw"`, `"auto-checked"`, `"statements-verified"`, or `"full-verified"`.
   ```
 
 - Page anchors MUST be strictly monotonic ascending across the document and match
-  `selected_pages` from `manifest.json` (hard CI gate in Stage 4). For
+  `selected_pages` from `manifest.json` exactly (no missing or unexpected extra
+  page anchors; hard CI gate in Stage 4). Stage 4 also rejects verbatim
+  multi-paragraph duplicate blocks (hard CI gate) to catch cross-chunk or edit
+  splice corruption. For
   `origin: "tex_source"` inputs (whose `.tex` source does not encode physical PDF
   page breaks; pass either `.tex` or `.pdf`, not both), the document is anchored
   at `<!-- p. 1 -->` (matching the first selected page) and omitted companion-PDF
@@ -171,6 +174,10 @@ All three tags are escalated automatically to `CRITICAL` in Stage 4's QA queue.
 
 Every finalized document MUST end with a single HTML comment block stamped by
 `scripts/stage5_qa_viewer.py` (replacing Stage 3's preliminary `raw` block).
+Before writing the final deliverable, `stage5_qa_viewer.py apply` verifies that
+every `document_patches` hunk corresponds to an item marked `"edit"` and re-runs
+Stage 4's deterministic hard gates on the post-edit document (blocking delivery
+unless `--force` is explicitly passed).
 Stage 4 strips this block automatically if a finalized file is re-audited.
 
 Canonical Stage 5 schema:

@@ -31,6 +31,7 @@ from math2md.contracts import (
     sha256_text,
     utc_now_iso,
     write_json,
+    write_text_atomic,
 )
 
 VALID_QA_STATUSES = ("raw", "auto-checked", "statements-verified", "full-verified")
@@ -1784,9 +1785,9 @@ __KATEX_TAGS__
               <span>Live Markdown / LaTeX Buffer (overlapping edits merge automatically)</span>
               <button id="btn-revert-text" style="padding:2px 8px;font-size:11px;">Revert Snippet</button>
             </div>
-            <textarea id="md-editor" class="md-editor" spellcheck="false"></textarea>
+            <textarea id="md-editor" class="md-editor" spellcheck="false" autocomplete="off"></textarea>
             <div class="note-row">
-              <input id="item-note" type="text" placeholder="Reviewer note for this item (optional)...">
+              <input id="item-note" type="text" autocomplete="off" placeholder="Reviewer note for this item (optional)...">
             </div>
           </div>
         </section>
@@ -1925,6 +1926,9 @@ __KATEX_TAGS__
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
           state.decisions = parsed.decisions || {};
+          if (typeof parsed.selectedId === "string" && DATA.items.some(x => x.item_id === parsed.selectedId)) {
+            state.selectedId = parsed.selectedId;
+          }
           state.reviewer = parsed.reviewer || "";
           state.qa_status = parsed.qa_status || "statements-verified";
           state.overall_notes = parsed.overall_notes || "";
@@ -1971,6 +1975,7 @@ __KATEX_TAGS__
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify({
           decisions: state.decisions,
+          selectedId: state.selectedId,
           liveLines: state.liveLines,
           lineOwners: state.lineOwners,
           itemWindows: state.itemWindows,
@@ -2814,8 +2819,10 @@ __KATEX_TAGS__
 
       const liveSnippet = getLiveSnippet(item);
       const editor = document.getElementById("md-editor");
+      editor.dataset.itemId = item.item_id;
       editor.value = liveSnippet;
       document.getElementById("item-note").value = dec.note || "";
+      persist();
 
       updateOverlapNotice(item);
       updateVerdictUI(dec.status);
@@ -2871,6 +2878,13 @@ __KATEX_TAGS__
             ". Mark " + item.item_id + " as \"" + label + "\" while keeping the shared live buffer edits?"
           );
           if (!ok) return;
+          const win = getWindow(item);
+          for (let i = win.start - 1; i < win.end && i < state.lineOwners.length; i++) {
+            const owners = state.lineOwners[i] || [];
+            if (owners.includes(item.item_id) && owners.length > 1) {
+              state.lineOwners[i] = owners.filter(o => o !== item.item_id);
+            }
+          }
         }
       }
 
@@ -3288,12 +3302,46 @@ __KATEX_TAGS__
         selectItem(it.item_id);
       }
     };
+    function findForeignContextMatch(rawText, currentItemId, currentLiveSnippet, currentBaseSnippet) {
+      const norm = String(rawText || "").replace(/\r\n/g, "\n");
+      if (norm.length < 40) return null;
+      if (norm === String(currentLiveSnippet || "").replace(/\r\n/g, "\n")) return null;
+      if (norm === String(currentBaseSnippet || "").replace(/\r\n/g, "\n")) return null;
+      return DATA.items.find(other =>
+        other.item_id !== currentItemId &&
+        String(other.context_markdown || "").replace(/\r\n/g, "\n") === norm
+      ) || null;
+    }
+
+    function showEditorGuardNotice(message) {
+      const notice = document.getElementById("overlap-notice");
+      notice.style.display = "block";
+      notice.innerHTML = "<strong>Safety guard:</strong> " + escapeHtml(message);
+    }
+
     document.getElementById("md-editor").addEventListener("input", e => {
       const it = currentItem();
       if (!it) return;
+      const liveBefore = getLiveSnippet(it);
+      if (e.target.dataset.itemId && e.target.dataset.itemId !== it.item_id) {
+        e.target.dataset.itemId = it.item_id;
+        e.target.value = liveBefore;
+        showEditorGuardNotice("Blocked stale editor input bound to another item; restored " + it.item_id + ".");
+        return;
+      }
+      const foreign = findForeignContextMatch(e.target.value, it.item_id, liveBefore, it.context_markdown);
+      if (foreign) {
+        e.target.value = liveBefore;
+        showEditorGuardNotice(
+          "Blocked accidental overwrite of " + it.item_id + " with " + foreign.item_id + "'s snippet (e.g. from browser restore/undo)."
+        );
+        return;
+      }
       const dec = getDecision(it);
       applySnippetToLiveBuffer(it, e.target.value, it.item_id);
-      if (dec.status === "pending") {
+      if (hasOwnLiveEdits(it)) {
+        dec.status = "edit";
+      } else if (dec.status === "pending") {
         dec.status = "edit";
       }
       persist();
@@ -3403,6 +3451,18 @@ __KATEX_TAGS__
       else if (e.key === "f") setStatus("flagged", true);
     });
 
+    // Re-sync textarea against live buffer on bfcache / browser session restore
+    window.addEventListener("pageshow", () => {
+      const it = currentItem();
+      if (!it) return;
+      const editor = document.getElementById("md-editor");
+      editor.dataset.itemId = it.item_id;
+      const expected = getLiveSnippet(it);
+      if (editor.value !== expected) {
+        editor.value = expected;
+      }
+    });
+
     // Boot
     window.addEventListener("DOMContentLoaded", () => {
       loadSaved();
@@ -3410,7 +3470,11 @@ __KATEX_TAGS__
       initSplitResizer();
       renderHeaderAndBanners();
       if (DATA.items.length > 0) {
-        selectItem(DATA.items[0].item_id);
+        const initialId =
+          state.selectedId && DATA.items.some(x => x.item_id === state.selectedId)
+            ? state.selectedId
+            : DATA.items[0].item_id;
+        selectItem(initialId);
       } else {
         renderQueueList();
         document.getElementById("preview-box").innerHTML =
@@ -3636,7 +3700,7 @@ def build_viewer(args: argparse.Namespace) -> Path:
     html = html.replace("__KATEX_TAGS__", _katex_head_tags(katex_dir, out_html.parent))
     html = html.replace("__PAYLOAD_JSON__", _json_for_script_tag(payload))
 
-    out_html.write_text(html, encoding="utf-8", newline="\n")
+    write_text_atomic(out_html, html)
 
     b = audit.get("qa_budget_report", {})
     print(
@@ -3675,6 +3739,48 @@ def build_viewer(args: argparse.Namespace) -> Path:
 # ---------------------------------------------------------------------------
 # CLI Apply Mode
 # ---------------------------------------------------------------------------
+
+def validate_patches_against_decisions(
+    patches: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+) -> None:
+    """Verify every document patch hunk corresponds to at least one item marked 'edit'."""
+    if not patches or not decisions:
+        return
+
+    status_by_id = {
+        str(d["item_id"]): str(d.get("status", "pending"))
+        for d in decisions
+        if d.get("item_id")
+    }
+    if not status_by_id:
+        return
+
+    problems: list[str] = []
+    for idx, hunk in enumerate(patches, start=1):
+        start = int(hunk.get("start_line", 0))
+        end = int(hunk.get("end_line", 0))
+        src_ids = [str(i) for i in (hunk.get("source_item_ids") or []) if str(i)]
+        if not src_ids:
+            problems.append(
+                f"patch #{idx} (lines {start}-{end}) has empty source_item_ids (unattributed edit)"
+            )
+            continue
+        if not any(status_by_id.get(sid) == "edit" for sid in src_ids):
+            statuses = ", ".join(f"{sid}={status_by_id.get(sid, 'unknown')}" for sid in src_ids)
+            problems.append(
+                f"patch #{idx} (lines {start}-{end}) references only non-edit item(s) ({statuses})"
+            )
+
+    if problems:
+        detail = "; ".join(problems[:5])
+        if len(problems) > 5:
+            detail += f"; ... (+{len(problems) - 5} more)"
+        raise SystemExit(
+            "Inconsistent Stage 5 decisions vs. document_patches — refusing to apply silent or "
+            f"unattributed edits: {detail}. Inspect qa_decisions.json or pass --force to override."
+        )
+
 
 def apply_document_patches(
     markdown_text: str,
@@ -3948,6 +4054,8 @@ def run_apply(args: argparse.Namespace) -> Stage5SignoffLog:
         raise SystemExit(f"Invalid qa_status {qa_status!r}; expected one of {VALID_QA_STATUSES}.")
 
     if document_patches is not None:
+        if not args.force:
+            validate_patches_against_decisions(document_patches, decisions_list)
         patched_text, applied_edit_ids = apply_document_patches(
             source_text, document_patches, force=args.force
         )
@@ -3955,6 +4063,36 @@ def run_apply(args: argparse.Namespace) -> Stage5SignoffLog:
         patched_text, applied_edit_ids = apply_line_edits(
             source_text, decisions_list, force=args.force
         )
+
+    # Re-run deterministic Stage 4 hard gates on the post-edit document before delivery
+    from scripts import stage4_audit
+
+    manifest_path = work_root / "manifest.json"
+    raw_path = work_root / "stage1_raw.md"
+    post_audit = stage4_audit.run_audit_text(
+        patched_text,
+        markdown_path=str(out_md_path),
+        raw_path=raw_path if raw_path.is_file() else None,
+        manifest_path=manifest_path if manifest_path.is_file() else None,
+        work_root=work_root,
+    )
+    if not post_audit.passed_hard_gates:
+        err_summary = "\n  - ".join(post_audit.hard_errors[:10])
+        if not args.force:
+            raise SystemExit(
+                f"Post-edit Stage 4 hard gates FAILED ({len(post_audit.hard_errors)} error(s)) — "
+                f"refusing to write corrupted deliverable:\n  - {err_summary}\n"
+                "Fix the Stage 5 edit/decisions and re-apply (or pass --force to override)."
+            )
+        print(
+            f"[stage5_qa_viewer:apply] WARN (--force): post-edit Stage 4 hard gates failed "
+            f"({len(post_audit.hard_errors)} error(s)):\n  - {err_summary}",
+            file=sys.stderr,
+        )
+        stage4_passed = False
+    else:
+        stage4_passed = True
+
     remaining_epistemic = count_epistemic_tags(patched_text)
 
     counts = {"pass": 0, "edit": 0, "flagged": 0, "pending": 0}
@@ -3980,8 +4118,7 @@ def run_apply(args: argparse.Namespace) -> Stage5SignoffLog:
     final_text = update_frontmatter_qa_status(patched_text, qa_status)
     final_text = stamp_audit_log_footer(final_text, audit_block)
 
-    out_md_path.parent.mkdir(parents=True, exist_ok=True)
-    out_md_path.write_text(final_text, encoding="utf-8", newline="\n")
+    write_text_atomic(out_md_path, final_text)
 
     signoff = Stage5SignoffLog(
         citekey=args.citekey,
@@ -4011,9 +4148,8 @@ def run_apply(args: argparse.Namespace) -> Stage5SignoffLog:
     if external_dec_source is not None and external_dec_source.is_file():
         archived_dec_path = work_root / "qa_decisions.json"
         if archived_dec_path.resolve() != external_dec_source:
-            archived_dec_path.parent.mkdir(parents=True, exist_ok=True)
             content = external_dec_source.read_text(encoding="utf-8").replace("\r\n", "\n")
-            archived_dec_path.write_text(content, encoding="utf-8", newline="\n")
+            write_text_atomic(archived_dec_path, content)
 
     print(f"[stage5_qa_viewer:apply] citekey={args.citekey} qa_status={qa_status} reviewer={reviewer}")
     print(f"  applied_edits={len(applied_edit_ids)} ({applied_edit_ids or 'none'})")
@@ -4099,7 +4235,11 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--status", choices=list(VALID_QA_STATUSES), default=None, help="Override qa_status.")
     pa.add_argument("--reviewer", default=None, help="Override reviewer name.")
     pa.add_argument("--notes", default=None, help="Override sign-off notes.")
-    pa.add_argument("--force", action="store_true", help="Bypass SHA-256 mismatch safety checks.")
+    pa.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass SHA-256, patch/decision consistency, and post-edit Stage 4 hard-gate safety checks.",
+    )
 
     return p
 

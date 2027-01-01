@@ -78,14 +78,18 @@ You do **not** need Node.js/`npm` unless you choose `@google/gemini-cli`. Pick w
   gemini   # run once to authenticate
   ```
 - **Option B — Antigravity CLI (`agy`, no Node.js / `npm` required):**
-  Pass `--runner agy` to Stages 1 and 3, or set it once for your shell session:
+  Pass `--runner agy` to Stages 1 and 3, or set your session defaults once (works across all stages and retries; `MATH2MD_ADAPTIVE_MODELS` also works with Gemini CLI and custom runners after copying [models.example.json](models.example.json) to `models.json`):
   ```powershell
   # Windows PowerShell
   $env:MATH2MD_RUNNER = "agy"
+  # Optional: enable adaptive tier routing for Stages 1 & 3 (requires local models.json)
+  $env:MATH2MD_ADAPTIVE_MODELS = "models.json"
   ```
   ```bash
   # macOS / Linux (bash/zsh)
   export MATH2MD_RUNNER=agy
+  # Optional: enable adaptive tier routing for Stages 1 & 3 (requires local models.json)
+  export MATH2MD_ADAPTIVE_MODELS=models.json
   ```
 - **Option C — Any custom stdin-compatible LLM CLI:**
   ```bash
@@ -101,41 +105,27 @@ You do **not** need Node.js/`npm` unless you choose `@google/gemini-cli`. Pick w
 
 All commands run from the repository root with `.venv` activated. By default, `python -m math2md` runs Stages 0–5 in a single command (pass metadata once; stop cleanly at Stage 5 human QA, or report the exact failing stage and recovery command if anything breaks). You can use either `python -m math2md run <INPUT> ...` or the shorthand `python -m math2md <INPUT> ...`.
 
-**Input modes (`.pdf` *or* `.tex`):** Pass either a `.pdf` (Examples 1–2) or a `.tex` file / TeX directory / arXiv `.tar.gz` (Example 3). Although Stage 0 still accepts `PDF + --tex-path` / `--download-tex` for compatibility, passing the `.tex` directly is strongly recommended whenever you have it—in `tex_source` mode, Stage 1 extracts from `.tex` (skipping PDF PNGs by default) and Stage 5 audits against the aligned `.tex` source so a mismatched PDF compilation can never desync the viewer.
+**Input modes (`.pdf` *or* `.tex`):** Pass either a `.pdf` (Examples 1 & 3) or a `.tex` file / TeX directory / arXiv `.tar.gz` (Example 2). Although Stage 0 still accepts `PDF + --tex-path` / `--download-tex` for compatibility, passing the `.tex` directly is strongly recommended whenever you have it—in `tex_source` mode, Stage 1 extracts from `.tex` (skipping PDF PNGs by default) and Stage 5 audits against the aligned `.tex` source so a mismatched PDF compilation can never desync the viewer.
 
-If you are using `agy` or a custom CLI instead of the default `gemini`, set `MATH2MD_RUNNER` once in your shell (see Step 2 above) or add `--runner agy` (plus optional `--model <id>` or `--adaptive-models models.json`; see [models.example.json](models.example.json)).
+If you set `MATH2MD_RUNNER` and (optionally) `MATH2MD_ADAPTIVE_MODELS` in Step 2 above, they apply automatically to every command below—you only need `--runner` / `--model` / `--adaptive-models <path|off>` for per-command overrides (see [models.example.json](models.example.json)).
 
-### Example 1 — Quick Smoke Run & Non-Consecutive Page Ranges (PDF, e.g. `1-2` or `2-3,7-8`)
-
-`--pages` accepts single ranges (`"1-2"`), open-ended ranges (`"10-end"`), and **non-consecutive page blocks** (`"2-3,7-8"` or `"1-2,48"`—useful for extracting just the introduction and bibliography of a long monograph). Contiguous runs are batched separately so distant pages are never mixed in a single Vision OCR call, and Stages 4–5 preserve exact monotonic page anchors and navigation:
-
-```bash
-# Preview prompts & routing without calling an LLM (optional)
-python -m math2md papers/2301.01234.pdf --citekey demo2023 --pages "2-3,7-8" --arxiv-id 2301.01234 --backend vision --dry-run
-
-# Run Stages 0–5 in one pass and open the side-by-side QA viewer
-python -m math2md papers/2301.01234.pdf --citekey demo2023 --pages "2-3,7-8" --arxiv-id 2301.01234 --backend vision --open
-
-# After clicking Export in the viewer (auto-detects Downloads/qa_decisions_demo2023.json
-# and archives a copy into work/demo2023/qa_decisions.json), deliver work/demo2023/output/demo2023.md:
-python -m math2md apply --citekey demo2023
-# Optional: pass --output path/to/final.md to export the deliverable to a custom location
-```
-
-### Example 2 — Full Scanned PDF from a Local Path (`papers/smith1984.pdf`)
+### Example 1 — Full Scanned PDF from a Local Path (`papers/smith1984.pdf`)
 
 ```bash
 # Run Stages 0–5 (auto-selects mineru if installed, otherwise vision OCR; attaches page PNGs for Tier C in Stage 3)
-python -m math2md papers/smith1984.pdf --citekey smith1984 --offline --title "Sample Monograph" --author "Smith, A." --year 1984 --open
+# and open the side-by-side QA viewer with overflow items included:
+python -m math2md papers/smith1984.pdf --citekey smith1984 --offline --include-overflow --title "Sample Monograph" --author "Smith, A." --year 1984 --open
 
-# Or enable opt-in adaptive tier routing using your local models.json (copied from models.example.json):
-python -m math2md papers/smith1984.pdf --citekey smith1984 --offline --adaptive-models models.json --title "Sample Monograph" --author "Smith, A." --year 1984 --open
-
-# After reviewing flagged formulas and exporting decisions from the viewer (writes work/smith1984/output/smith1984.md):
+# After reviewing flagged formulas and clicking Export in the viewer (auto-detects
+# Downloads/qa_decisions_smith1984.json and archives a copy into work/smith1984/qa_decisions.json),
+# deliver work/smith1984/output/smith1984.md:
 python -m math2md apply --citekey smith1984
+# Optional: pass --output path/to/final.md to export the deliverable to a custom location
 ```
 
-### Example 3 — `.tex` Sources (arXiv `.tar.gz` Bundle or Local `.tex` + `.bbl`/`.bib`)
+> **Optional flags:** Omit `--include-overflow` to cap Stage 5 at the 30-minute primary queue. `--title`, `--author`, and `--year` are also optional frontmatter overrides—Stage 0 auto-fills `title` and `author` only when a PDF has clean embedded metadata (many scanned PDFs do not) and never auto-detects `year`, so passing them explicitly keeps YAML frontmatter complete. To enable adaptive routing for a single run without setting `MATH2MD_ADAPTIVE_MODELS`, add `--adaptive-models models.json`.
+
+### Example 2 — `.tex` Sources (arXiv `.tar.gz` Bundle or Local `.tex` + `.bbl`/`.bib`)
 
 When you have an arXiv `.tar.gz` source bundle, TeX directory, or local `.tex` file (plus Pandoc or LaTeXML), pass it directly—no companion PDF, PyMuPDF, or `pdflatex` is required:
 
@@ -146,7 +136,7 @@ When you have an arXiv `.tar.gz` source bundle, TeX directory, or local `.tex` f
 
 ```bash
 # 1) Preferred: arXiv .tar.gz source bundle (auto-extracts main .tex + companion .bbl/.bib/.aux)
-python -m math2md papers/2301.01234.tar.gz --citekey demo2024 --adaptive-models models.json --title "How to Read a Math Paper" --authors "Author, A.; Author, B." --year 2024 --open
+python -m math2md papers/2301.01234.tar.gz --citekey demo2024 --title "How to Read a Math Paper" --authors "Author, A.; Author, B." --year 2024 --open
 
 # 2) Separate local .tex with explicit --bbl or --bib (or pass .tex alone for deterministic key cleanup)
 python -m math2md papers/paper.tex --bbl papers/paper.bbl --citekey demo2024 --title "How to Read a Math Paper" --authors "Author, A.; Author, B." --year 2024 --open
@@ -158,6 +148,21 @@ python -m math2md papers/paper.tex --bbl papers/paper.bbl --citekey demo2024 --t
 
 # Deliver final work/demo2024/output/demo2024.md after Stage 5 review (or pass --output path/to/file.md)
 python -m math2md apply --citekey demo2024
+```
+
+### Example 3 — Quick Smoke Run, Non-Consecutive Page Ranges & `--dry-run` (PDF, e.g. `1-2` or `2-3,7-8`)
+
+`--pages` accepts single ranges (`"1-2"`), open-ended ranges (`"10-end"`), and **non-consecutive page blocks** (`"2-3,7-8"` or `"1-2,48"`—useful for extracting just the introduction and bibliography of a long monograph). Contiguous runs are batched separately so distant pages are never mixed in a single Vision OCR call, and Stages 4–5 preserve exact monotonic page anchors and navigation:
+
+```bash
+# Run Stages 0–5 on a page subset and open the side-by-side QA viewer
+python -m math2md papers/2301.01234.pdf --citekey demo2023 --pages "2-3,7-8" --arxiv-id 2301.01234 --backend vision --open
+
+# Optional: preview rendered prompts & adaptive tier routing without calling an LLM
+python -m math2md papers/2301.01234.pdf --citekey demo2023 --pages "2-3,7-8" --arxiv-id 2301.01234 --backend vision --dry-run
+
+# Deliver work/demo2023/output/demo2023.md after Stage 5 export:
+python -m math2md apply --citekey demo2023
 ```
 
 ### Example 4 — Recovering from Stage 4 Hard Errors (Targeted Audit Retry)
@@ -193,7 +198,7 @@ Profiles a PDF (image coverage, effective DPI, Type 3 bitmap fonts) or accepts a
 python -m scripts.stage0_triage path/to/paper.pdf --citekey smith1984 --pages "1-5"
 # TeX-only mode: python -m scripts.stage0_triage path/to/paper.tex --citekey demo2024 --bbl path/to/paper.bbl
 # Optional flags: --arxiv-id 2301.01234 --download-tex | --tex-path paper.tex | --aux/--bbl/--bib | --tier C | --offline
-# Optional bibliographic metadata (populates Stage 3 YAML frontmatter):
+# Optional bibliographic metadata (populates Stage 3 YAML frontmatter; PDFs only auto-fill title/author when clean embedded metadata exists, and never auto-detect year):
 #   --title "..." --author "Last, First" --authors "A; B" --year 1984 --venue "..." --doi "..." --mr-number "..." | --meta-json meta.json
 ```
 
@@ -253,7 +258,7 @@ $env:MATH2MD_ADAPTIVE_MODELS = "models.json"
 ```
 
 ### Stage 4 — Automated CI Gate & 30-Min Budgeted QA Queue
-Checks monotonic page anchors, balanced LaTeX delimiters, zero anchors inside `$$ ... $$`, epistemic tags (`[ILLEGIBLE]`, `[UNCERTAIN]`, `[SIC]`), raw Unicode math symbols inside LaTeX, non-blocking internal theorem/equation cross-reference warnings, and Stage 1→3 truncation/summarization guards. Exits `1` if any hard gate fails:
+Checks exact monotonic page anchors (matching `manifest.selected_pages` with no missing or unexpected anchors), verbatim multi-paragraph duplicate blocks, balanced LaTeX delimiters, zero anchors inside `$$ ... $$`, epistemic tags (`[ILLEGIBLE]`, `[UNCERTAIN]`, `[SIC]`), raw Unicode math symbols inside LaTeX, non-blocking internal theorem/equation cross-reference warnings, and Stage 1→3 truncation/summarization guards. Exits `1` if any hard gate fails:
 
 ```bash
 python -m scripts.stage4_audit work/smith1984/stage3_clean.md --raw work/smith1984/stage1_raw.md --manifest work/smith1984/manifest.json --qa-budget-min 30

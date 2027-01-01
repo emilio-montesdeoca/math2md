@@ -3133,6 +3133,294 @@ def test_stage5_linked_display_box_wraps_formula_and_sic_without_trailing_prose(
     assert "trailingProseRaw" in html_txt
 
 
+def test_stage4_unexpected_page_anchors_and_duplicate_block_hard_gates(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    write_json(
+        manifest_path,
+        {
+            "citekey": "dupcheck",
+            "source_pdf": "dummy.pdf",
+            "source_sha256": "0" * 64,
+            "total_pages": 5,
+            "selected_pages": [1, 2],
+            "scan_tier": "B",
+            "origin": "scanned_pdf",
+            "created_at": "2026-01-01T00:00:00Z",
+            "pipeline_version": "0.1.0",
+        },
+    )
+
+    para_a = (
+        "For a description of the unitary dual we introduce coordinates on the dual Lie algebra "
+        "and define the standard polarization subalgebra with maximal isotropic dimension."
+    )
+    para_b = (
+        "Using this coordinate system we expand the character on the unipotent radical and obtain "
+        "the explicit Kirillov orbit parametrization together with the theta series intertwining map."
+    )
+
+    # 1. Clean 2-page doc passes with 0 duplicate blocks
+    clean_md = tmp_path / "clean.md"
+    clean_md.write_text(
+        f"<!-- p. 1 -->\n\n{para_a}\n\n{para_b}\n\n<!-- p. 2 -->\n\n"
+        "A completely distinct concluding paragraph explaining the relation to classical Fourier coefficients.\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rep_clean = stage4_audit.run_audit(clean_md, manifest_path=manifest_path)
+    assert rep_clean.passed_hard_gates is True
+    assert rep_clean.metrics["duplicate_blocks"] == 0
+
+    # 2. Extra unexpected page anchor (p. 3 not in selected_pages=[1, 2]) fails hard gate
+    extra_pg_md = tmp_path / "extra_pg.md"
+    extra_pg_md.write_text(
+        f"<!-- p. 1 -->\n\n{para_a}\n\n<!-- p. 2 -->\n\n{para_b}\n\n<!-- p. 3 -->\n\nExtra tail.\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rep_extra = stage4_audit.run_audit(extra_pg_md, manifest_path=manifest_path)
+    assert rep_extra.passed_hard_gates is False
+    assert any("Unexpected page anchors" in e and "[3]" in e for e in rep_extra.hard_errors)
+
+    # 3. Verbatim multi-paragraph duplicate block fails hard gate even with valid page anchors
+    dup_md = tmp_path / "dup.md"
+    dup_md.write_text(
+        f"<!-- p. 1 -->\n\n{para_a}\n\n{para_b}\n\n"
+        "Some intermediate unique exposition separating the first occurrence from the duplicate splice.\n\n"
+        f"<!-- p. 2 -->\n\n{para_a}\n\n{para_b}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rep_dup = stage4_audit.run_audit(dup_md, manifest_path=manifest_path)
+    assert rep_dup.passed_hard_gates is False
+    assert rep_dup.metrics["duplicate_blocks"] == 1
+    assert any("Verbatim multi-paragraph duplicate block" in e for e in rep_dup.hard_errors)
+    assert any(it.category == "duplicate_block" and it.risk == "CRITICAL" for it in rep_dup.primary_queue)
+
+
+def test_stage5_viewer_guards_and_apply_consistency_plus_post_edit_stage4_gate(tmp_path: Path) -> None:
+    work_dir = tmp_path / "work"
+    work_root = work_dir / "splicebug"
+    work_root.mkdir(parents=True)
+
+    p1_para = (
+        "Given a classical tube domain we study four families of simple Euclidean Jordan algebras "
+        "and their symmetric cones with fixed signature and positive definite Hermitian matrices."
+    )
+    p2_para = (
+        "Historically the most classical Fourier expansion starts from the maximal parabolic subgroup "
+        "whose unipotent radical consists of translations along the real vector space."
+    )
+    p3_para_a = (
+        "For a description of the unitary dual we introduce coordinates on the dual Lie algebra "
+        "and express each functional in terms of the dual root-vector basis elements."
+    )
+    p3_para_b = (
+        "For each functional we choose a polarization subalgebra of maximal isotropic dimension "
+        "and define the corresponding unitary character on the exponential subgroup."
+    )
+
+    stage3_lines = [
+        "---",
+        'citekey: "splicebug"',
+        'qa_status: "raw"',
+        "---",
+        "",
+        "<!-- p. 1 -->",
+        "",
+        p1_para + " saitsfying [SIC: p.1, source prints saitsfying, likely satisfying] $B(e, e) = 1$.",
+        "",
+        "<!-- p. 2 -->",
+        "",
+        p2_para,
+        "",
+        "<!-- p. 3 -->",
+        "",
+        p3_para_a,
+        "",
+        p3_para_b + " [SIC: p.3, source prints l_l, likely l_k].",
+        "",
+    ]
+    stage3_text = "\n".join(stage3_lines)
+    stage3_md = work_root / "stage3_clean.md"
+    stage3_md.write_text(stage3_text, encoding="utf-8", newline="\n")
+    (work_root / "stage1_raw.md").write_text(stage3_text, encoding="utf-8", newline="\n")
+    write_json(
+        work_root / "manifest.json",
+        {
+            "citekey": "splicebug",
+            "source_pdf": "splicebug.pdf",
+            "source_sha256": "1" * 64,
+            "total_pages": 3,
+            "selected_pages": [1, 2, 3],
+            "scan_tier": "B",
+            "origin": "scanned_pdf",
+            "created_at": "2026-01-01T00:00:00Z",
+            "pipeline_version": "0.1.0",
+        },
+    )
+
+    rep = stage4_audit.run_audit(
+        stage3_md,
+        raw_path=work_root / "stage1_raw.md",
+        manifest_path=work_root / "manifest.json",
+    )
+    assert rep.passed_hard_gates is True
+    write_json(work_root / "qa_queue.json", rep.to_dict())
+
+    # 1. Viewer HTML includes browser-restore & cross-item contamination defenses
+    out_html = stage5_qa_viewer.build_viewer(
+        stage5_qa_viewer.build_parser().parse_args(
+            ["build", "--citekey", "splicebug", "--work-dir", str(work_dir)]
+        )
+    )
+    html_txt = out_html.read_text(encoding="utf-8")
+    assert 'id="md-editor" class="md-editor" spellcheck="false" autocomplete="off"' in html_txt
+    assert "selectedId: state.selectedId" in html_txt
+    assert "editor.dataset.itemId = item.item_id;" in html_txt
+    assert "findForeignContextMatch(" in html_txt
+    assert 'window.addEventListener("pageshow"' in html_txt
+
+    orig_lines = stage3_text.splitlines()
+    p1_line = next(i for i, ln in enumerate(orig_lines, start=1) if "saitsfying" in ln)
+    p2_anchor_line = next(i for i, ln in enumerate(orig_lines, start=1) if "<!-- p. 2 -->" in ln)
+    src_sha = sha256_file(stage3_md)
+
+    # 2. Apply MUST reject document_patches attributed to a 'pass' item (silent edit bug)
+    silent_edit_dec = work_root / "bad_silent.json"
+    write_json(
+        silent_edit_dec,
+        {
+            "pipeline_version": "0.1.0",
+            "citekey": "splicebug",
+            "source_markdown": str(stage3_md.resolve()),
+            "source_markdown_sha256": src_sha,
+            "include_overflow": True,
+            "reviewer": "Tester",
+            "qa_status": "statements-verified",
+            "reviewed_at": "2026-01-01T12:00:00Z",
+            "notes": "",
+            "document_patches": [
+                {
+                    "start_line": p1_line,
+                    "end_line": p1_line,
+                    "original_lines": [orig_lines[p1_line - 1]],
+                    "replacement_lines": [orig_lines[p1_line - 1].replace("saitsfying", "satisfying")],
+                    "source_item_ids": ["QA-0001"],
+                }
+            ],
+            "decisions": [
+                {"item_id": "QA-0001", "status": "pass"},
+                {"item_id": "QA-0002", "status": "pass"},
+            ],
+        },
+    )
+    with pytest.raises(SystemExit, match="Inconsistent Stage 5 decisions vs. document_patches"):
+        stage5_qa_viewer.run_apply(
+            stage5_qa_viewer.build_parser().parse_args(
+                ["apply", "--citekey", "splicebug", "--work-dir", str(work_dir), "--decisions", str(silent_edit_dec)]
+            )
+        )
+    assert not (work_root / "output" / "splicebug.md").exists()
+
+    # 3. Apply MUST reject unattributed patch hunks (empty source_item_ids)
+    unattr_dec = work_root / "bad_unattr.json"
+    write_json(
+        unattr_dec,
+        {
+            "pipeline_version": "0.1.0",
+            "citekey": "splicebug",
+            "source_markdown": str(stage3_md.resolve()),
+            "source_markdown_sha256": src_sha,
+            "include_overflow": True,
+            "reviewer": "Tester",
+            "qa_status": "statements-verified",
+            "reviewed_at": "2026-01-01T12:00:00Z",
+            "notes": "",
+            "document_patches": [
+                {
+                    "start_line": p1_line,
+                    "end_line": p1_line,
+                    "original_lines": [orig_lines[p1_line - 1]],
+                    "replacement_lines": [orig_lines[p1_line - 1] + " "],
+                    "source_item_ids": [],
+                }
+            ],
+            "decisions": [
+                {"item_id": "QA-0001", "status": "edit"},
+                {"item_id": "QA-0002", "status": "pass"},
+            ],
+        },
+    )
+    with pytest.raises(SystemExit, match="empty source_item_ids"):
+        stage5_qa_viewer.run_apply(
+            stage5_qa_viewer.build_parser().parse_args(
+                ["apply", "--citekey", "splicebug", "--work-dir", str(work_dir), "--decisions", str(unattr_dec)]
+            )
+        )
+
+    # 4. Apply MUST reject a post-edit splice that deletes <!-- p. 2 --> / injects p. 3 / duplicates paragraphs
+    corrupt_splice_dec = work_root / "bad_splice.json"
+    write_json(
+        corrupt_splice_dec,
+        {
+            "pipeline_version": "0.1.0",
+            "citekey": "splicebug",
+            "source_markdown": str(stage3_md.resolve()),
+            "source_markdown_sha256": src_sha,
+            "include_overflow": True,
+            "reviewer": "Tester",
+            "qa_status": "statements-verified",
+            "reviewed_at": "2026-01-01T12:00:00Z",
+            "notes": "",
+            "document_patches": [
+                {
+                    "start_line": p1_line,
+                    "end_line": p2_anchor_line,
+                    "original_lines": orig_lines[p1_line - 1 : p2_anchor_line],
+                    "replacement_lines": [
+                        p3_para_a,
+                        "",
+                        "<!-- p. 3 -->",
+                        "",
+                        p3_para_b + " [SIC: p.3, source prints l_l, likely l_k].",
+                    ],
+                    "source_item_ids": ["QA-0001"],
+                }
+            ],
+            "decisions": [
+                {"item_id": "QA-0001", "status": "edit"},
+                {"item_id": "QA-0002", "status": "pass"},
+            ],
+        },
+    )
+    with pytest.raises(SystemExit, match="Post-edit Stage 4 hard gates FAILED"):
+        stage5_qa_viewer.run_apply(
+            stage5_qa_viewer.build_parser().parse_args(
+                ["apply", "--citekey", "splicebug", "--work-dir", str(work_dir), "--decisions", str(corrupt_splice_dec)]
+            )
+        )
+    assert not (work_root / "output" / "splicebug.md").exists()
+
+    # 5. --force override allows writing if explicitly requested, and truthfully logs stage4_passed: false
+    stage5_qa_viewer.run_apply(
+        stage5_qa_viewer.build_parser().parse_args(
+            [
+                "apply",
+                "--citekey",
+                "splicebug",
+                "--work-dir",
+                str(work_dir),
+                "--decisions",
+                str(corrupt_splice_dec),
+                "--force",
+            ]
+        )
+    )
+    forced_out = (work_root / "output" / "splicebug.md").read_text(encoding="utf-8")
+    assert "stage4_passed: false" in forced_out
+
+
 
 
 

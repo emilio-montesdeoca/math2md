@@ -30,9 +30,14 @@ anyone (human or AI coding agent) modifying `math2md`.
 2. **Strict 3-tag epistemic vocabulary:** Only `[ILLEGIBLE: ...]`,
    `[UNCERTAIN: ...]`, and `[SIC: ...]` (no nested `]`). All three escalate to
    `CRITICAL` in Stage 4.
-3. **Never weaken Stage 4 hard gates:** Monotonic `<!-- p. X -->` anchors, zero
-   anchors inside `$$ ... $$`, balanced `$`/`$$`/`{`/`}`/`\left`/`\right`/`\begin`/`\end`,
-   and Stage 1→3 truncation/summarization guards must remain blocking (exit code 1).
+3. **Never weaken Stage 4 hard gates:** Strict monotonic `<!-- p. X -->` anchors
+   matching `manifest.selected_pages` (no missing or unexpected extra anchors),
+   zero anchors inside `$$ ... $$`, verbatim multi-paragraph duplicate-block
+   detection, balanced `$`/`$$`/`{`/`}`/`\left`/`\right`/`\begin`/`\end`, and
+   Stage 1→3 truncation/summarization guards must remain blocking (exit code 1).
+   Stage 5 `apply` MUST also verify patch-vs-decision consistency and re-run
+   Stage 4 hard gates on the post-edit document before writing the final
+   deliverable (unless `--force` is explicitly passed).
 4. **30-minute budgeted human QA with overflow advisory:** Preserve
    `primary_queue`, `overflow_queue`, `has_mid_to_high_overflow`, and explicit
    overflow warnings (`--include-overflow` opt-in in Stage 5).

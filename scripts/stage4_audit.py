@@ -33,6 +33,7 @@ from math2md.contracts import (
     RiskLevel,
     read_json,
     sha256_file,
+    sha256_text,
     utc_now_iso,
     write_json,
 )
@@ -628,13 +629,115 @@ def _find_chunk_start_line(
     return fallback_line
 
 
-def run_audit(
-    md_path: Path,
+def find_duplicate_paragraph_blocks(
+    lines: list[str],
+    line_offset: int,
+    *,
+    min_para_chars: int = 40,
+    min_window_chars: int = 300,
+) -> list[tuple[int, int, int, int, str]]:
+    """Detect verbatim non-overlapping multi-paragraph duplicate blocks.
+
+    Returns list of (first_line, dup_start_line, dup_end_line, char_len, excerpt).
+    """
+    paras: list[tuple[int, int, str]] = []
+    in_code_fence = False
+    buf: list[str] = []
+    buf_start: int | None = None
+    buf_end: int = 0
+
+    def _flush() -> None:
+        nonlocal buf, buf_start, buf_end
+        if buf and buf_start is not None:
+            raw_joined = "\n".join(buf)
+            no_comments = re.sub(r"<!--.*?-->", "", raw_joined, flags=re.DOTALL)
+            norm = re.sub(r"\s+", " ", no_comments).strip()
+            if len(norm) >= min_para_chars:
+                paras.append((buf_start, buf_end, norm))
+        buf = []
+        buf_start = None
+
+    for rel_idx, line in enumerate(lines):
+        line_no = rel_idx + 1 + line_offset
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            _flush()
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
+        if not stripped:
+            _flush()
+            continue
+        if buf_start is None:
+            buf_start = line_no
+        buf_end = line_no
+        buf.append(line)
+    _flush()
+
+    if len(paras) < 4:
+        return []
+
+    seen: dict[str, int] = {}
+    raw_hits: list[tuple[int, int, int, int, int, str]] = []
+    for i in range(len(paras) - 1):
+        w_text = paras[i][2] + "\n" + paras[i + 1][2]
+        if len(w_text) < min_window_chars:
+            continue
+        if w_text in seen:
+            first_i = seen[w_text]
+            if i >= first_i + 2:
+                raw_hits.append(
+                    (
+                        first_i,
+                        i,
+                        paras[first_i][0],
+                        paras[i][0],
+                        paras[i + 1][1],
+                        w_text,
+                    )
+                )
+        else:
+            seen[w_text] = i
+
+    if not raw_hits:
+        return []
+
+    # Coalesce contiguous sliding-window hits into one report per duplicated span
+    merged: list[tuple[int, int, int, int, str]] = []
+    cur_first_i, cur_dup_i, cur_first_line, cur_dup_start, cur_dup_end, cur_text = raw_hits[0]
+    cur_chars = len(cur_text)
+    for first_i, dup_i, first_line, dup_start, dup_end, w_text in raw_hits[1:]:
+        if dup_i <= cur_dup_i + 2 and first_i <= cur_first_i + 2:
+            cur_first_i = first_i
+            cur_dup_i = dup_i
+            cur_dup_end = max(cur_dup_end, dup_end)
+            cur_chars = max(cur_chars, len(w_text))
+        else:
+            merged.append((cur_first_line, cur_dup_start, cur_dup_end, cur_chars, cur_text[:140]))
+            cur_first_i, cur_dup_i, cur_first_line, cur_dup_start, cur_dup_end, cur_text = (
+                first_i,
+                dup_i,
+                first_line,
+                dup_start,
+                dup_end,
+                w_text,
+            )
+            cur_chars = len(cur_text)
+    merged.append((cur_first_line, cur_dup_start, cur_dup_end, cur_chars, cur_text[:140]))
+    return merged
+
+
+def run_audit_text(
+    full_text: str,
+    *,
+    markdown_path: str = "<memory>",
+    markdown_sha256: str | None = None,
     raw_path: Path | None = None,
     manifest_path: Path | None = None,
     qa_budget_min: float = DEFAULT_QA_BUDGET_MINUTES,
+    work_root: Path | None = None,
 ) -> AuditReport:
-    full_text = md_path.read_text(encoding="utf-8")
     # Strip trailing QA_AUDIT_LOG block if re-auditing a finalized file
     body_only = re.sub(r"<!--\s*QA_AUDIT_LOG.*?-->", "", full_text, flags=re.DOTALL)
     body, line_offset = strip_frontmatter(body_only)
@@ -648,12 +751,13 @@ def run_audit(
             page_anchor_lines.setdefault(p_num, rel_idx + 1 + line_offset)
 
     default_body_line = line_offset + 1
+    md_anchor_path = (work_root / "stage3_clean.md") if work_root is not None else Path(markdown_path)
     manifest: dict[str, Any] | None = (
         read_json(manifest_path) if (manifest_path and manifest_path.exists()) else None
     )
     is_tex_source = bool(manifest and manifest.get("origin") == "tex_source")
     tex_custom_macros, tex_labels = (
-        _load_tex_source_metadata(manifest, md_path) if is_tex_source else (set(), set())
+        _load_tex_source_metadata(manifest, md_anchor_path) if is_tex_source else (set(), set())
     )
     hard_errors: list[str] = []
     warnings: list[str] = []
@@ -706,8 +810,9 @@ def run_audit(
                     f"Non-monotonic or duplicate page anchor: p. {prev} followed by p. {curr}."
                 )
         if manifest is not None:
-            expected_pages = manifest.get("selected_pages", [])
+            expected_pages = [int(p) for p in manifest.get("selected_pages", [])]
             missing = sorted(set(expected_pages) - set(found_pages))
+            unexpected = sorted(set(found_pages) - set(expected_pages))
             if missing:
                 if (
                     manifest.get("origin") == "tex_source"
@@ -720,6 +825,30 @@ def run_audit(
                     )
                 else:
                     hard_errors.append(f"Missing expected page anchors from manifest: {missing}")
+            if unexpected and expected_pages:
+                hard_errors.append(
+                    f"Unexpected page anchors not in manifest selected_pages: {unexpected}"
+                )
+
+    # 1b. Verbatim Multi-Paragraph Duplicate Block Guard
+    dup_blocks = find_duplicate_paragraph_blocks(lines, line_offset)
+    for first_line, dup_start, dup_end, char_len, excerpt in dup_blocks:
+        first_page = line_pages.get(first_line)
+        dup_page = line_pages.get(dup_start)
+        msg = (
+            f"Verbatim multi-paragraph duplicate block ({char_len} chars) at line {dup_start} "
+            f"(p. {dup_page}), duplicating line {first_line} (p. {first_page})."
+        )
+        hard_errors.append(msg)
+        add_risk(
+            "CRITICAL",
+            "duplicate_block",
+            dup_page,
+            dup_start,
+            excerpt,
+            msg,
+            end_line=dup_end,
+        )
 
     # 2. Math Delimiter & LaTeX Syntax Checks
     math_blocks, delim_errors = extract_math_and_check_delimiters(lines, line_offset, line_pages)
@@ -1088,7 +1217,7 @@ def run_audit(
 
     # 5c. Stage 3 Math-Token Drift Check (TeX sources only: surface LLM normalization drift)
     if is_tex_source:
-        s3_log_path = md_path.parent / "stage3_log.json"
+        s3_log_path = md_anchor_path.parent / "stage3_log.json"
         if s3_log_path.is_file():
             try:
                 s3_log = read_json(s3_log_path)
@@ -1101,7 +1230,7 @@ def run_audit(
                     continue
                 cid = str(ch_rec.get("chunk_id") or "chunk")
                 jac = float(mdiff.get("token_jaccard", 0.0))
-                chunk_file = md_path.parent / "stage3_chunks" / str(ch_rec.get("clean_filename") or f"{cid}.md")
+                chunk_file = md_anchor_path.parent / "stage3_chunks" / str(ch_rec.get("clean_filename") or f"{cid}.md")
                 drift_line = _find_chunk_start_line(lines, line_offset, chunk_file, default_body_line)
                 drift_msg = (
                     f"Stage 3 math-token drift in {cid} (jaccard={jac:.2f}, flags={flags}); "
@@ -1166,12 +1295,13 @@ def run_audit(
         "explicit_flags": flag_counts,
         "unresolved_cross_refs": len(xref_warnings),
         "truncation_anomaly_pages": truncation_pages,
+        "duplicate_blocks": len(dup_blocks),
         "total_risk_flags": len(risk_items),
     }
 
     return AuditReport(
-        markdown_path=str(md_path),
-        markdown_sha256=sha256_file(md_path),
+        markdown_path=str(markdown_path),
+        markdown_sha256=markdown_sha256 if markdown_sha256 is not None else sha256_text(full_text),
         run_at=utc_now_iso(),
         passed_hard_gates=len(hard_errors) == 0,
         hard_errors=hard_errors,
@@ -1180,6 +1310,24 @@ def run_audit(
         qa_budget_report=budget_report,
         primary_queue=primary_queue,
         overflow_queue=overflow_queue,
+    )
+
+
+def run_audit(
+    md_path: Path,
+    raw_path: Path | None = None,
+    manifest_path: Path | None = None,
+    qa_budget_min: float = DEFAULT_QA_BUDGET_MINUTES,
+) -> AuditReport:
+    full_text = md_path.read_text(encoding="utf-8")
+    return run_audit_text(
+        full_text,
+        markdown_path=str(md_path),
+        markdown_sha256=sha256_file(md_path),
+        raw_path=raw_path,
+        manifest_path=manifest_path,
+        qa_budget_min=qa_budget_min,
+        work_root=md_path.parent,
     )
 
 
