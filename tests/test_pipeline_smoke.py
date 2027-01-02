@@ -1633,7 +1633,7 @@ def test_stage0_tex_only_and_invalid_extension(tmp_path: Path) -> None:
     assert manifest.scan_tier == "A"
     assert manifest.source_pdf == ""
     assert manifest.tex_path == str(tex_file.resolve())
-    assert manifest.total_pages == 1
+    assert manifest.total_pages is None
     assert manifest.selected_pages == [1]
     assert manifest.authors == ["Hypatia", "Euclid"]
     assert profile.pages == []
@@ -3419,6 +3419,448 @@ def test_stage5_viewer_guards_and_apply_consistency_plus_post_edit_stage4_gate(t
     )
     forced_out = (work_root / "output" / "splicebug.md").read_text(encoding="utf-8")
     assert "stage4_passed: false" in forced_out
+
+
+# ---------------------------------------------------------------------------
+# TeX Preprocessor Regression Suite (Audited Issues 1–6 + Opt-In --compile-aux)
+# ---------------------------------------------------------------------------
+
+def test_tex_preprocess_section_scoped_theorems_headings_appendix_and_setcounter() -> None:
+    from math2md import tex_preprocess as tp
+
+    tex_src = r"""\documentclass{article}
+\newtheorem{theorem}  {Theorem}    [section]
+\newtheorem*{theorem*}{Theorem}
+\newtheorem{lemma}      [theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{remark}     [theorem]{Remark}
+\numberwithin{equation}{section}
+\begin{document}
+\section{Introduction}\label{s:intro}
+\subsection*{Notation}
+\begin{theorem}\label{t:first}
+First statement.
+\end{theorem}
+\begin{theorem*}
+Unnumbered statement.
+\end{theorem*}
+\begin{lemma}[Borcherds]\label{l:bor}
+Second statement in section 1.
+\end{lemma}
+\section{Local calculations}\label{s:local}
+\subsection{Setup}
+\subsubsection{Bessel models}\label{s:bessel}
+\begin{proposition}\label{p:local}
+Resets to 2.1 with inner equation:
+\begin{equation}\label{e:inner}
+x = 1.
+\end{equation}
+\end{proposition}
+\subsection{Proof of Proposition \ref{p:local}}\label{s:proof}
+By Theorem \ref{t:first}, Lemma \ref{l:bor}, Section \ref{s:bessel}, and \eqref{e:inner}.
+\appendix
+\section{Extra details}\label{s:app}
+\setcounter{theorem}{4}
+\begin{remark}\label{r:app}
+Should be A.5.
+\end{remark}
+See Section \ref{s:app} and Remark \ref{r:app}.
+\end{document}
+"""
+    analysis = tp.analyze_tex_document(tex_src)
+    assert analysis.labels["s:intro"] == "1"
+    assert analysis.labels["t:first"] == "1.1"
+    assert analysis.labels["l:bor"] == "1.2"
+    assert analysis.labels["s:local"] == "2"
+    assert analysis.labels["s:bessel"] == "2.1.1"
+    assert analysis.labels["p:local"] == "2.1"
+    assert analysis.labels["e:inner"] == "2.1"
+    assert analysis.labels["s:proof"] == "2.2"
+    assert analysis.labels["s:app"] == "A"
+    assert analysis.labels["r:app"] == "A.5"
+    assert analysis.unresolved_labels == []
+
+    ref_map = stage1_extract.TexRefMap(
+        citekey="thmtest",
+        main_tex="paper.tex",
+        ref_map_source="tex_inferred",
+        bib_source="none",
+        generated_at="2026-01-01T00:00:00Z",
+        pipeline_version="0.1.0",
+        labels=analysis.labels,
+    )
+    rewritten, placeholders = tp.rewrite_tex_for_pandoc(tex_src, ref_map, analysis=analysis)
+
+    # Numbered \newtheorem declarations are converted to \newtheorem* so Pandoc keeps div classes
+    # without emitting global counters; \ref inside \subsection title is resolved before Pandoc.
+    assert r"\newtheorem*{theorem}{Theorem}" in rewritten
+    assert r"\newtheorem*{lemma}{Lemma}" in rewritten
+    assert r"\newtheorem*{proposition}{Proposition}" in rewritten
+    assert "Proof of Proposition 2.1}" in rewritten
+    assert "By Theorem 1.1, Lemma 1.2, Section 2.1.1, and (2.1)." in rewritten
+    assert "See Section A and Remark A.5." in rewritten
+    # Unstarred headings get section placeholders; starred \subsection*{Notation} does not.
+    assert r"\subsection*{Notation}" in rewritten
+
+    # Simulate Pandoc Markdown output containing the placeholders and verify clean restoration
+    sec_ph_intro = next(k for k, v in placeholders.sec.items() if v == "1")
+    sec_ph_bessel = next(k for k, v in placeholders.sec.items() if v == "2.1.1")
+    sec_ph_proof = next(k for k, v in placeholders.sec.items() if v == "2.2")
+    sec_ph_app = next(k for k, v in placeholders.sec.items() if v == "A")
+    thm_ph_first = next(k for k, v in placeholders.thm.items() if v == "1.1")
+    thm_ph_bor = next(k for k, v in placeholders.thm.items() if v == "1.2")
+    thm_ph_app = next(k for k, v in placeholders.thm.items() if v == "A.5")
+
+    fake_pandoc_md = (
+        f"# QQM2MSEC{sec_ph_intro}QQ Introduction\n\n"
+        "## Notation {.unnumbered}\n\n"
+        f"::: theorem\n**Theorem** (QQM2MTHM{thm_ph_first}QQ). *First statement.*\n:::\n\n"
+        f"::: lemma\n**Lemma** (QQM2MTHM{thm_ph_bor}QQQQM2MOPTQQBorcherds). *Second statement.*\n:::\n\n"
+        f"### QQM2MSEC{sec_ph_bessel}QQ Bessel models\n\n"
+        f"## QQM2MSEC{sec_ph_proof}QQ Proof of Proposition 2.1\n\n"
+        f"# QQM2MSEC{sec_ph_app}QQ Extra details\n\n"
+        f"::: remark\n*Remark* (QQM2MTHM{thm_ph_app}QQ). Should be A.5.\n:::\n"
+    )
+    post = tp.postprocess_pandoc_markdown(fake_pandoc_md, ref_map, placeholders=placeholders)
+    assert "# 1. Introduction" in post
+    assert "## Notation {.unnumbered}" in post
+    assert "**Theorem 1.1**." in post
+    assert "**Lemma 1.2** (Borcherds)." in post
+    assert "### 2.1.1. Bessel models" in post
+    assert "## 2.2. Proof of Proposition 2.1" in post
+    assert "# A. Extra details" in post
+    assert "*Remark A.5*." in post
+    assert "QQM2M" not in post
+
+
+def test_tex_preprocess_comments_bibitems_and_references_prefixes(tmp_path: Path) -> None:
+    from math2md import tex_preprocess as tp
+
+    tex_src = r"""\documentclass{article}
+\begin{document}
+\section{Main}
+\begin{equation}\label{eq:one}
+a = 1. \\% trailing comment after double backslash
+\end{equation}
+\begin{comment}
+\begin{equation}\label{Btrafoeq}
+b = 2.
+\end{equation}
+\end{comment}
+\iffalse
+Note $A \iff B$ must not break iffalse nesting!
+\begin{equation}\label{eq:dead_if}
+c = 3.
+\end{equation}
+\else
+\begin{equation}\label{eq:two}
+d = 4.
+\end{equation}
+\fi
+See \eqref{eq:one}, \eqref{eq:two}, and \cite{Alpha,Gamma}.
+\begin{thebibliography}{99}
+% \bibitem{Ghost1} Ignored commented entry.
+\bibitem{Alpha} A. Alpha, First Paper, 2020.
+% \bibitem{Ghost2} Another commented entry.
+\begin{comment}
+\bibitem{Ghost3} Comment-env bibitem.
+\end{comment}
+\bibitem{Beta} B. Beta, Second Paper, 2021.
+\bibitem{Gamma} G. Gamma, Third Paper, 2022.
+\end{thebibliography}
+\end{document}
+"""
+    main_tex = tmp_path / "comments_bib.tex"
+    main_tex.write_text(tex_src, encoding="utf-8", newline="\n")
+
+    ref_map, analysis, _warns = tp.build_tex_ref_map(main_tex, citekey="cbib")
+    # Dead equations inside \begin{comment} and \iffalse are NOT counted; active \else IS counted
+    assert "Btrafoeq" not in ref_map.labels
+    assert "eq:dead_if" not in ref_map.labels
+    assert ref_map.labels["eq:one"] == "1"
+    assert ref_map.labels["eq:two"] == "2"
+
+    # Commented-out \bibitem lines are NOT counted
+    assert ref_map.bib_source == "tex_thebibliography"
+    assert ref_map.citations == {"Alpha": "1", "Beta": "2", "Gamma": "3"}
+    assert "Ghost1" not in ref_map.citations
+    assert "Ghost3" not in ref_map.citations
+
+    rewritten, placeholders = tp.rewrite_tex_for_pandoc(tex_src, ref_map, analysis=analysis)
+    assert "Btrafoeq" not in rewritten
+    assert "eq:dead_if" not in rewritten
+    assert r"\section*{References}" in rewritten
+    assert r"\begin{thebibliography}{99}" not in rewritten
+    assert len(placeholders.bib) == 3
+
+    fake_md = (
+        "See (1), (2), and [@Alpha; @Gamma].\n\n"
+        "# References\n\n"
+        "QQM2MBIB0QQ A. Alpha, First Paper, 2020.\n\n"
+        "QQM2MBIB1QQ B. Beta, Second Paper, 2021.\n\n"
+        "QQM2MBIB2QQ G. Gamma, Third Paper, 2022.\n"
+    )
+    post = tp.postprocess_pandoc_markdown(fake_md, ref_map, placeholders=placeholders)
+    assert "[1; 3]" in post
+    assert "[1] A. Alpha" in post
+    assert "[2] B. Beta" in post
+    assert "[3] G. Gamma" in post
+    assert "QQM2M" not in post
+
+    # Stage 4 _load_tex_source_metadata also ignores labels inside \begin{comment}
+    _macros, tex_labels = stage4_audit._load_tex_source_metadata(
+        {"tex_path": str(main_tex)}, main_tex
+    )
+    assert "Btrafoeq" not in tex_labels
+    assert "eq:dead_if" not in tex_labels
+    assert "eq:one" in tex_labels
+
+
+def test_tex_preprocess_align_substack_nonumber_and_unlabeled_tags(tmp_path: Path) -> None:
+    from math2md import tex_preprocess as tp
+
+    tex_src = r"""\documentclass{article}
+\numberwithin{equation}{section}
+\begin{document}
+\section{Intro}
+\begin{equation}
+u_1 = 1 % unlabeled with trailing comment
+\end{equation}
+\begin{equation}\label{eq:two}
+u_2 = 2
+\end{equation}
+\begin{align}\label{weakmaass}
+f(\tau) &= \sum_{n} c^+(n) q^n \\
+\nonumber &\phantom{=}{}+ \sum_{\substack{n \in \mathbb{Q} \\ n \neq 0}} c^-(n) H(2\pi n v)
+\end{align}
+\begin{align}\label{wm}
+g(\tau) &= 0
+\end{align}
+\begin{gather}
+p = 1 \\
+q = 2 \label{eq:q}
+\end{gather}
+\begin{subequations}\label{eq:subgrp}
+\begin{align}
+s_1 &= 1 \label{eq:sub_a} \\
+s_2 &= 2
+\end{align}
+\end{subequations}
+See \eqref{weakmaass}, \eqref{wm}, \eqref{eq:q}, \eqref{eq:subgrp}, \eqref{eq:sub_a}.
+\end{document}
+"""
+    analysis = tp.analyze_tex_document(tex_src)
+    assert analysis.labels["eq:two"] == "1.2"
+    assert analysis.labels["weakmaass"] == "1.3"
+    # \substack{... \\ ...} inside \nonumber row MUST NOT increment equation counter!
+    assert analysis.labels["wm"] == "1.4"
+    # gather row 1 (unlabeled) = 1.5, row 2 (labeled eq:q) = 1.6
+    assert analysis.labels["eq:q"] == "1.6"
+    assert analysis.labels["eq:subgrp"] == "1.7"
+    assert analysis.labels["eq:sub_a"] == "1.7a"
+
+    ref_map = stage1_extract.TexRefMap(
+        citekey="eqtest",
+        main_tex="eq.tex",
+        ref_map_source="tex_inferred",
+        bib_source="none",
+        generated_at="2026-01-01T00:00:00Z",
+        pipeline_version="0.1.0",
+        labels=analysis.labels,
+    )
+    rewritten, _ph = tp.rewrite_tex_for_pandoc(tex_src, ref_map, analysis=analysis)
+    # Every numbered equation/row (both labeled AND unlabeled!) gets \tag{...}
+    assert r"\tag{1.1}" in rewritten
+    assert r"\tag{1.2}" in rewritten
+    assert r"\tag{1.3}" in rewritten
+    assert r"\tag{1.4}" in rewritten
+    assert r"\tag{1.5}" in rewritten
+    assert r"\tag{1.6}" in rewritten
+    assert r"\tag{1.7a}" in rewritten
+    assert r"\tag{1.7b}" in rewritten
+    # Trailing comment safety: \tag{1.1} is placed on its own uncommented line, not after %
+    assert "% unlabeled with trailing comment\n\\tag{1.1}" in rewritten
+    assert "See (1.3), (1.4), (1.6), (1.7), (1.7a)." in rewritten
+
+    # .aux ground truth resynchronizes subsequent unlabeled equations too
+    aux_path = tmp_path / "sync.aux"
+    aux_path.write_text(r"\newlabel{eq:two}{{1.10}{2}}" + "\n", encoding="utf-8", newline="\n")
+    aux_lbls, _ = tp.parse_aux_file(aux_path)
+    synced = tp.analyze_tex_document(tex_src, aux_labels=aux_lbls)
+    assert synced.labels["eq:two"] == "1.10"
+    assert synced.labels["weakmaass"] == "1.11"
+    assert synced.labels["wm"] == "1.12"
+
+
+def test_tex_preprocess_table_counter_and_subtable_caption_isolation() -> None:
+    from math2md import tex_preprocess as tp
+
+    tex_src = r"""\documentclass{article}
+\begin{document}
+\section{Bounds}
+Values are listed in Table \ref{table:bound-for-h(m,l)} (see also \ref{sub:zero} and \ref{sub:pos}).
+\begin{table}[ht]
+\caption{The values of $\Xi_{m,\ell}$ for which $|h_{m,\ell}|\leq\Xi_{m,\ell}$.}\label{table:bound-for-h(m,l)}
+\begin{subtable}{.9\linewidth}
+\centering
+\begin{tabular}{|c|c|}
+0 & 1 \\
+\end{tabular}
+\caption{In case $c(\Lambda)=0$.}\label{sub:zero}
+\end{subtable}\\\vspace{0.5cm}
+\begin{subtable}{.9\linewidth}
+\centering
+\begin{tabular}{|c|c|}
+0 & 0 \\
+\end{tabular}
+\caption{In case $c(\Lambda)>0$.}\label{sub:pos}
+\end{subtable}
+\end{table}
+\end{document}
+"""
+    analysis = tp.analyze_tex_document(tex_src)
+    assert analysis.labels["table:bound-for-h(m,l)"] == "1"
+    assert analysis.labels["sub:zero"] == "1a"
+    assert analysis.labels["sub:pos"] == "1b"
+    assert len(analysis.table_rewrites) == 1
+
+    ref_map = stage1_extract.TexRefMap(
+        citekey="tbltest",
+        main_tex="tbl.tex",
+        ref_map_source="tex_inferred",
+        bib_source="none",
+        generated_at="2026-01-01T00:00:00Z",
+        pipeline_version="0.1.0",
+        labels=analysis.labels,
+    )
+    rewritten, _ph = tp.rewrite_tex_for_pandoc(tex_src, ref_map, analysis=analysis)
+    assert "Table 1 (see also 1a and 1b)." in rewritten
+    assert r"\textbf{Table 1:} The values of $\Xi_{m,\ell}$" in rewritten
+    assert r"\caption{(a) In case $c(\Lambda)=0$.}" in rewritten
+    assert r"\caption{(b) In case $c(\Lambda)>0$.}" in rewritten
+    assert r"\begin{subtable}" not in rewritten
+    assert ".9\\linewidth" not in rewritten
+
+
+def test_tex_only_frontmatter_unpaginated_and_compile_aux_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from math2md import cli as math2md_cli
+    from math2md import tex_preprocess as tp
+
+    # 1. Stage 3 frontmatter: TeX-only without companion PDF emits total_pages: null & pages_extracted: "unpaginated"
+    fm_tex_only = stage3_reconstruct.build_yaml_frontmatter(
+        manifest={
+            "citekey": "cmbs2023",
+            "source_pdf": "",
+            "source_sha256": "a" * 64,
+            "origin": "tex_source",
+            "scan_tier": "A",
+            "total_pages": None,
+            "selected_pages": [1],
+        },
+        chunks_index={
+            "source_raw_sha256": "b" * 64,
+            "total_chunks": 1,
+            "notation_hints": "",
+        },
+        generated_at="2026-01-15T00:00:00Z",
+        model="deterministic-no-llm",
+        ocr_engine="pandoc (tex_source)",
+    )
+    assert 'pages_extracted: "unpaginated"' in fm_tex_only
+    assert "total_pages: null" in fm_tex_only
+
+    # Companion-PDF TeX mode preserves physical PDF page count
+    fm_tex_with_pdf = stage3_reconstruct.build_yaml_frontmatter(
+        manifest={
+            "citekey": "bf2006",
+            "source_pdf": str(tmp_path / "bf.pdf"),
+            "source_sha256": "a" * 64,
+            "origin": "tex_source",
+            "scan_tier": "A",
+            "total_pages": 23,
+            "selected_pages": list(range(1, 24)),
+        },
+        chunks_index={
+            "source_raw_sha256": "b" * 64,
+            "total_chunks": 1,
+            "notation_hints": "",
+        },
+        generated_at="2026-01-15T00:00:00Z",
+        model="deterministic-no-llm",
+        ocr_engine="pandoc (tex_source)",
+    )
+    assert 'pages_extracted: "1-23"' in fm_tex_with_pdf
+    assert "total_pages: 23" in fm_tex_with_pdf
+
+    # 2. --compile-aux is opt-in (default False) on both Stage 1 and unified CLI
+    s1_defaults = stage1_extract.build_parser().parse_args(["--citekey", "demo"])
+    assert s1_defaults.compile_aux is False
+    cli_defaults = math2md_cli.build_parser().parse_args(["run", "paper.tex", "--citekey", "demo"])
+    assert cli_defaults.compile_aux is False
+    assert "--compile-aux" not in math2md_cli._build_stage0_argv(cli_defaults)
+    assert "--compile-aux" not in math2md_cli._build_stage1_argv(cli_defaults)
+    cli_opt_in = math2md_cli.build_parser().parse_args(
+        ["run", "paper.tex", "--citekey", "demo", "--compile-aux"]
+    )
+    assert "--compile-aux" not in math2md_cli._build_stage0_argv(cli_opt_in)
+    assert "--compile-aux" in math2md_cli._build_stage1_argv(cli_opt_in)
+
+    # 3. Opt-in compile_tex_for_aux invokes pdflatex with -no-shell-escape & falls back cleanly on error
+    paper = tmp_path / "optin.tex"
+    paper.write_text(
+        r"\documentclass{article}\begin{document}\begin{equation}\label{e:x}x=1\end{equation}\end{document}" + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    seen_cmds: list[list[str]] = []
+
+    monkeypatch.setattr(tp.shutil, "which", lambda name: "/usr/bin/pdflatex" if name == "pdflatex" else None)
+
+    def _fake_pdflatex_ok(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        out_dir_arg = next(a for a in cmd if a.startswith("-output-directory="))
+        out_dir = Path(out_dir_arg.split("=", 1)[1])
+        (out_dir / "optin.aux").write_text(r"\newlabel{e:x}{{9.9}{3}}" + "\n", encoding="utf-8", newline="\n")
+
+        class _P:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _P()
+
+    monkeypatch.setattr(tp.subprocess, "run", _fake_pdflatex_ok)
+    ref_ok, _an_ok, warns_ok = tp.build_tex_ref_map(
+        paper, "optin", compile_aux=True, scratch_dir=tmp_path / "scratch_ok"
+    )
+    assert len(seen_cmds) == 2
+    assert "-no-shell-escape" in seen_cmds[0]
+    assert "-interaction=nonstopmode" in seen_cmds[0]
+    assert "-halt-on-error" in seen_cmds[0]
+    assert ref_ok.ref_map_source == "aux_exact"
+    assert ref_ok.labels["e:x"] == "9.9"
+    assert any("aux_compiled" in w for w in warns_ok)
+
+    # Compile failure falls back cleanly to Option A deterministic parsing
+    def _fake_pdflatex_fail(cmd, **_kwargs):
+        class _P:
+            returncode = 1
+            stdout = "! LaTeX Error: File `missing.sty' not found."
+            stderr = ""
+
+        return _P()
+
+    monkeypatch.setattr(tp.subprocess, "run", _fake_pdflatex_fail)
+    ref_fb, _an_fb, warns_fb = tp.build_tex_ref_map(
+        paper, "optin_fb", compile_aux=True, scratch_dir=tmp_path / "scratch_fb"
+    )
+    assert ref_fb.ref_map_source == "tex_inferred"
+    assert ref_fb.labels["e:x"] == "1"
+    assert any("compile_aux_failed" in w for w in warns_fb)
+
 
 
 

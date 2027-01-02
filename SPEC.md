@@ -25,7 +25,7 @@ source_provenance:
   origin: "scanned_pdf"           # tex_source | born_digital_pdf | scanned_pdf
   scan_tier: "C"                  # A (clean digital) | B (clean 300+ DPI scan) | C (degraded)
   source_sha256: "<64-hex-sha256>"
-  pages_extracted: "1-42"         # or subset e.g. "1-5, 18-27"
+  pages_extracted: "1-42"         # or subset e.g. "1-5, 18-27", or "unpaginated" for TeX-only inputs without PDF
   pipeline_version: "0.1.0"
   ocr_engine: "mineru-2.5"        # or "pymupdf-300dpi + <runner> (<model>)"
 notation_conventions:
@@ -36,7 +36,8 @@ qa_status: "auto-checked"         # raw | auto-checked | statements-verified | f
 ```
 
 Additional provenance sub-keys under `source_provenance` (such as `source_pdf`,
-`total_pages`, `stage1_sha256`, `chunks_count`, `stage3_model`, and `generated_at`)
+`total_pages` — `null` for TeX-only inputs without a companion PDF — `stage1_sha256`,
+`chunks_count`, `stage3_model`, and `generated_at`)
 are permitted for full reproducibility (`stage3_model` and `ocr_engine` may
 summarize multiple models as `"adaptive (...)"` when opt-in adaptive routing is
 used). `qa_status` MUST be quoted and restricted
@@ -67,14 +68,19 @@ to `"raw"`, `"auto-checked"`, `"statements-verified"`, or `"full-verified"`.
   TeX conversion-risk QA profile (unexpanded custom macros, grouped unresolved
   `\eqref`/labels, Stage 3 math-token drift, and `[SIC]` flags) and pair live
   KaTeX review against aligned source `.tex` snippets rather than PDF scans.
-  When Stage 1 extracts from `.tex`, it writes `work/<citekey>/tex_ref_map.json`
-  from `.aux`/`.bbl`/`.bib` (auto-discovered in arXiv `.tar.gz`/TeX directories or
-  passed via `--aux`/`--bbl`/`--bib`) or deterministic equation/bibliography
-  parsing (never inventing ambiguous theorem counters or numeric bibliography
-  indices) and logs `ref_map_source` and `bib_source` in `stage1_log.json`;
-  unmapped Pandoc citations (`[@Key note]`) are normalized deterministically to
-  `[Key, note]`, and Stage 3 may only resolve residual references/citations using
-  entries explicitly present in that map.
+  When Stage 1 extracts from `.tex`, it strips comments (`%`,
+  `\begin{comment}...\end{comment}`, and `\iffalse...\fi`), writes
+  `work/<citekey>/tex_ref_map.json` from `.aux`/`.bbl`/`.bib` (auto-discovered
+  in arXiv `.tar.gz`/TeX directories, passed via `--aux`/`--bbl`/`--bib`, or
+  generated via opt-in `--compile-aux`) or deterministic section/equation/declared-theorem/table/bibliography
+  parsing (never inventing counters for undeclared ambiguous theorem environments
+  or numeric bibliography indices from `.bib`), emits `\tag{...}` for all
+  numbered equations (labeled or unlabeled), preserves section-scoped theorem
+  headings, numbered section prefixes, distinct `subtable` captions, and
+  `[label]` bibliography prefixes, and logs `ref_map_source` and `bib_source` in
+  `stage1_log.json`; unmapped Pandoc citations (`[@Key note]`) are normalized
+  deterministically to `[Key, note]`, and Stage 3 may only resolve residual
+  references/citations using entries explicitly present in that map.
 - A page anchor MUST NEVER appear inside a `$$ ... $$` display math block (hard
   CI gate in Stage 4, as HTML comments inside display math break KaTeX).
 - If a single display equation splits across page `X-1` and page `X`, reassemble

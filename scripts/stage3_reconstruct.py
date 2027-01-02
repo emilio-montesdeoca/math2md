@@ -393,7 +393,16 @@ def build_yaml_frontmatter(
     ocr_engine: str | None = None,
 ) -> str:
     pages = manifest.get("selected_pages", [])
-    pages_yaml = _format_page_ranges(pages)
+    is_tex_only = (
+        str(manifest.get("origin") or "") == "tex_source"
+        and not str(manifest.get("source_pdf") or "").strip()
+    )
+    pages_yaml = "unpaginated" if is_tex_only else _format_page_ranges(pages)
+    raw_total_pages = manifest.get("total_pages")
+    if is_tex_only or raw_total_pages is None:
+        total_pages_yaml = "null"
+    else:
+        total_pages_yaml = str(int(raw_total_pages))
     title_val = str(manifest.get("title") or "")
     raw_authors = manifest.get("authors") or []
     authors_list = [str(a).strip() for a in raw_authors if str(a).strip()]
@@ -439,7 +448,7 @@ def build_yaml_frontmatter(
         f"  pipeline_version: {_yaml_quote(PIPELINE_VERSION)}",
         f"  ocr_engine: {_yaml_quote(engine_val)}",
         f"  source_pdf: {_yaml_quote(Path(manifest['source_pdf']).name if manifest.get('source_pdf') else '')}",
-        f"  total_pages: {manifest['total_pages']}",
+        f"  total_pages: {total_pages_yaml}",
         f"  stage1_sha256: {_yaml_quote(str(chunks_index['source_raw_sha256']))}",
         f"  chunks_count: {chunks_index['total_chunks']}",
         f"  stage3_model: {_yaml_quote(model)}",

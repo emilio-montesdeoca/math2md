@@ -589,8 +589,10 @@ def _load_tex_source_metadata(
             raw = tf.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             continue
-        # Strip unescaped % comments line-by-line
-        uncommented = "\n".join(re.split(r"(?<!\\)%", ln, maxsplit=1)[0] for ln in raw.splitlines())
+        # Strip %, \begin{comment}...\end{comment}, and \iffalse...\fi comments
+        from math2md.tex_preprocess import strip_tex_comments
+
+        uncommented = strip_tex_comments(raw)
         for m in TEX_CUSTOM_MACRO_DEF_RE.finditer(uncommented):
             name = m.group(1) or m.group(2) or m.group(3)
             if name and name not in _STANDARD_LATEX_MACROS:

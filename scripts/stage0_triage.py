@@ -573,7 +573,7 @@ def run_triage(args: argparse.Namespace) -> tuple[PaperManifest, TriageProfile]:
             citekey=args.citekey,
             source_pdf="",
             source_sha256=source_sha,
-            total_pages=1,
+            total_pages=None,
             selected_pages=[1],
             scan_tier=final_tier,
             origin="tex_source",

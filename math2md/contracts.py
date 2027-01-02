@@ -55,7 +55,7 @@ class PaperManifest:
     citekey: str
     source_pdf: str
     source_sha256: str
-    total_pages: int
+    total_pages: int | None
     selected_pages: list[int]
     scan_tier: ScanTier
     origin: Literal["tex_source", "born_digital_pdf", "scanned_pdf"]

@@ -147,6 +147,8 @@ def _build_stage1_argv(args: argparse.Namespace) -> list[str]:
         argv += ["--bbl", args.bbl]
     if args.bib:
         argv += ["--bib", args.bib]
+    if args.compile_aux:
+        argv.append("--compile-aux")
     if args.mineru_cmd:
         argv += ["--mineru-cmd", args.mineru_cmd]
     if args.mineru_backend:
@@ -466,6 +468,11 @@ def build_parser() -> argparse.ArgumentParser:
     g1 = pr.add_argument_group("Stage 1 (Extraction)")
     g1.add_argument("--backend", choices=["auto", "tex", "mineru", "vision"], default="auto", help="Extraction backend (default: auto).")
     g1.add_argument("--tex-tool", choices=["auto", "pandoc", "latexml"], default="auto", help="TeX converter (default: auto).")
+    g1.add_argument(
+        "--compile-aux",
+        action="store_true",
+        help="Opt-in: run a sandboxed pdflatex pass (-no-shell-escape) to generate exact .aux ground truth in TeX mode (default: off).",
+    )
     g1.add_argument("--mineru-cmd", default="mineru", help="MinerU CLI binary (default: mineru).")
     g1.add_argument("--mineru-backend", default=None, help="Optional MinerU -b backend override.")
     g1.add_argument("--dpi", type=int, default=0, help="PNG render DPI (0 = tier default).")

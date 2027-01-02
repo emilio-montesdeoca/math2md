@@ -50,6 +50,7 @@ from math2md.model_routing import (
     load_routing_config,
     route_stage1_batch,
 )
+from math2md import tex_preprocess as _tex_pp
 
 BackendType = Literal["tex", "mineru", "vision"]
 
@@ -354,503 +355,21 @@ def _locate_main_tex(source_path: Path, scratch_dir: Path) -> Path:
 # Backend 1: Deterministic .tex Fast Path (Pandoc / LaTeXML) + Ref/Bib Map
 # ---------------------------------------------------------------------------
 
-_NUMBERED_EQ_ENVS = ("equation", "align", "gather", "multline", "eqnarray")
-_MULTILINE_EQ_ENVS = ("align", "gather", "eqnarray")
-_PANDOC_REF_LINK_RE = re.compile(
-    r"\[\s*(?:\\\[|\$\$)?\s*([^\[\]\n$]+?)\s*(?:\\\]|\$\$)?\s*\]"
-    r"\(#([^)\s]+)\)"
-    r"(?:\{[^}]*reference-type=\"([^\"]+)\"[^}]*\})?",
-    re.DOTALL,
-)
-_PANDOC_CITE_BRACKET_RE = re.compile(
-    r"\[((?:[^\[\]@]*?)@[A-Za-z0-9_.:+-]+[^\]]*)\]"
-)
+_NUMBERED_EQ_ENVS = _tex_pp.NUMBERED_EQ_ENVS
+_MULTILINE_EQ_ENVS = _tex_pp.MULTILINE_EQ_ENVS
+_PANDOC_REF_LINK_RE = _tex_pp._PANDOC_REF_LINK_RE
+_PANDOC_CITE_BRACKET_RE = _tex_pp._PANDOC_CITE_BRACKET_RE
 
-
-def _strip_tex_comments(tex: str) -> str:
-    return "\n".join(re.split(r"(?<!\\)%", ln, maxsplit=1)[0] for ln in tex.splitlines())
-
-
-def _clean_bibtex_value(raw: str) -> str:
-    """Strip simple LaTeX accent commands and braces from a BibTeX field value."""
-    s = raw.strip()
-    # Unwrap simple LaTeX accents like {\'e}, \'e, \"o, \c{c}
-    s = re.sub(r"\\['\"`^~=.uvHcdbkt]\{?([A-Za-z])\}?", r"\1", s)
-    s = re.sub(r"\\[a-zA-Z]+\{([^}]*)\}", r"\1", s)
-    s = s.replace("{", "").replace("}", "").replace("~", " ")
-    return " ".join(s.split()).strip()
-
-
-def _extract_author_surname(author_str: str) -> str:
-    """Extract clean surname from 'Last, First' or 'First [von] Last'."""
-    cleaned = _clean_bibtex_value(author_str)
-    if not cleaned:
-        return ""
-    if "," in cleaned:
-        return cleaned.split(",", 1)[0].strip()
-    parts = cleaned.split()
-    if len(parts) == 1:
-        return parts[0]
-    particles = {"de", "del", "della", "der", "di", "du", "la", "le", "van", "von", "zu", "ter"}
-    idx = len(parts) - 1
-    while idx > 0 and parts[idx - 1].lower() in particles:
-        idx -= 1
-    return " ".join(parts[idx:])
-
-
-def _split_bibtex_authors(raw_authors: str) -> list[str]:
-    """Split BibTeX author field on top-level ' and ' (ignoring braces)."""
-    authors: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    i = 0
-    n = len(raw_authors)
-    while i < n:
-        ch = raw_authors[i]
-        if ch == "{":
-            depth += 1
-            buf.append(ch)
-            i += 1
-        elif ch == "}":
-            depth = max(0, depth - 1)
-            buf.append(ch)
-            i += 1
-        elif depth == 0 and re.match(r"\s+and\s+", raw_authors[i:], re.IGNORECASE):
-            m = re.match(r"\s+and\s+", raw_authors[i:], re.IGNORECASE)
-            assert m is not None
-            authors.append("".join(buf).strip())
-            buf = []
-            i += m.end()
-        else:
-            buf.append(ch)
-            i += 1
-    if buf:
-        authors.append("".join(buf).strip())
-    return [a for a in authors if a]
-
-
-def _parse_bib_fields(body: str) -> dict[str, str]:
-    """Parse key = value fields from the interior of a BibTeX entry."""
-    fields: dict[str, str] = {}
-    i = 0
-    n = len(body)
-    while i < n:
-        while i < n and (body[i].isspace() or body[i] == ","):
-            i += 1
-        if i >= n:
-            break
-        m_key = re.match(r"([A-Za-z][A-Za-z0-9_-]*)\s*=\s*", body[i:])
-        if not m_key:
-            # Skip to next comma
-            nxt = body.find(",", i)
-            if nxt == -1:
-                break
-            i = nxt + 1
-            continue
-        fkey = m_key.group(1).lower()
-        i += m_key.end()
-        if i >= n:
-            break
-        if body[i] == "{":
-            val, next_i = _read_brace_group(body, i)
-            if val is None:
-                break
-            fields[fkey] = val
-            i = next_i
-        elif body[i] == '"':
-            j = i + 1
-            depth = 0
-            while j < n:
-                ch = body[j]
-                if ch == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth = max(0, depth - 1)
-                elif ch == '"' and depth == 0:
-                    break
-                j += 1
-            fields[fkey] = body[i + 1 : j]
-            i = j + 1
-        else:
-            j = i
-            while j < n and body[j] not in ",\r\n}":
-                j += 1
-            fields[fkey] = body[i:j].strip()
-            i = j
-    return fields
-
-
-def _parse_bib_file(bib_path: Path) -> dict[str, str]:
-    """Parse a BibTeX .bib file into deterministic author-year labels (never invents numbers)."""
-    if not bib_path.is_file():
-        return {}
-    text = bib_path.read_text(encoding="utf-8", errors="ignore")
-    citations: dict[str, str] = {}
-    n = len(text)
-    i = 0
-    entry_re = re.compile(r"@([A-Za-z]+)\s*([{(])")
-
-    while i < n:
-        m = entry_re.search(text, i)
-        if not m:
-            break
-        etype = m.group(1).lower()
-        open_ch = m.group(2)
-        close_ch = "}" if open_ch == "{" else ")"
-        start_body = m.end()
-
-        # Walk to matching closing delimiter
-        depth = 1
-        j = start_body
-        while j < n and depth > 0:
-            ch = text[j]
-            if ch == "\\" and j + 1 < n:
-                j += 2
-                continue
-            if ch == open_ch:
-                depth += 1
-            elif ch == close_ch:
-                depth -= 1
-            j += 1
-        if depth != 0:
-            break
-
-        inner = text[start_body : j - 1]
-        i = j
-        if etype in ("comment", "preamble", "string"):
-            continue
-        comma_idx = inner.find(",")
-        if comma_idx == -1:
-            continue
-        ckey = inner[:comma_idx].strip()
-        if not ckey:
-            continue
-
-        fields = _parse_bib_fields(inner[comma_idx + 1 :])
-        raw_people = fields.get("author") or fields.get("editor") or ""
-        surnames = [
-            sn for sn in (_extract_author_surname(a) for a in _split_bibtex_authors(raw_people))
-            if sn
-        ]
-        m_year = re.search(r"\b(\d{4})\b", fields.get("year") or "")
-        year_str = m_year.group(1) if m_year else ""
-
-        if len(surnames) == 1:
-            who = surnames[0]
-        elif len(surnames) == 2:
-            who = f"{surnames[0]}-{surnames[1]}"
-        elif len(surnames) >= 3:
-            who = f"{surnames[0]} et al."
-        else:
-            who = ""
-
-        if who and year_str:
-            citations[ckey] = f"{who} {year_str}"
-        elif who:
-            citations[ckey] = who
-        else:
-            citations[ckey] = ckey
-
-    return citations
-
-
-def _discover_bib_files(main_tex: Path, tex_text: str, explicit_bib: Path | None) -> list[Path]:
-    """Locate .bib files from explicit --bib, \\bibliography/\\addbibresource, or same directory."""
-    if explicit_bib is not None:
-        return [explicit_bib] if explicit_bib.is_file() else []
-
-    uncommented = _strip_tex_comments(tex_text)
-    found: list[Path] = []
-    seen: set[Path] = set()
-
-    def _add(cand: Path) -> None:
-        if cand.is_file():
-            res = cand.resolve()
-            if res not in seen:
-                seen.add(res)
-                found.append(res)
-
-    # 1. \bibliography{refs1,refs2}
-    for m in re.finditer(r"\\bibliography\s*\{([^}]+)\}", uncommented):
-        for raw_name in m.group(1).split(","):
-            name = raw_name.strip()
-            if not name:
-                continue
-            p = main_tex.parent / name
-            if p.suffix.lower() != ".bib":
-                p = p.with_suffix(".bib")
-            _add(p)
-
-    # 2. \addbibresource[...]{refs.bib}
-    for m in re.finditer(r"\\addbibresource\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", uncommented):
-        name = m.group(1).strip()
-        if not name:
-            continue
-        p = main_tex.parent / name
-        if p.suffix.lower() != ".bib" and not p.is_file():
-            p = p.with_suffix(".bib")
-        _add(p)
-
-    if found:
-        return found
-
-    # 3. Same stem or companion *.bib in main_tex directory
-    same_stem = main_tex.with_suffix(".bib")
-    if same_stem.is_file():
-        _add(same_stem)
-    else:
-        for cand in sorted(main_tex.parent.glob("*.bib")):
-            _add(cand)
-    return found
-
-
-def _discover_single_companion(
-    main_tex: Path,
-    suffix: str,
-    explicit_path: Path | None,
-) -> Path | None:
-    """Resolve explicit companion file > same-stem file > sole matching file in main_tex dir."""
-    if explicit_path is not None:
-        return explicit_path if explicit_path.is_file() else None
-    same_stem = main_tex.with_suffix(suffix)
-    if same_stem.is_file():
-        return same_stem
-    siblings = sorted(main_tex.parent.glob(f"*{suffix}"))
-    if len(siblings) == 1:
-        return siblings[0]
-    return None
-
-
-def _read_brace_group(text: str, open_idx: int) -> tuple[str | None, int]:
-    """Read a balanced `{...}` group starting at `open_idx`; return (inner, next_idx)."""
-    if open_idx >= len(text) or text[open_idx] != "{":
-        return None, open_idx
-    depth = 0
-    i = open_idx
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\" and i + 1 < len(text):
-            i += 2
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[open_idx + 1 : i], i + 1
-        i += 1
-    return None, open_idx
-
-
-def _parse_aux_file(aux_path: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Extract exact label->number and citekey->label maps from a LaTeX .aux file."""
-    labels: dict[str, str] = {}
-    citations: dict[str, str] = {}
-    if not aux_path.is_file():
-        return labels, citations
-    text = aux_path.read_text(encoding="utf-8", errors="ignore")
-
-    for m in re.finditer(r"\\newlabel\{([^}]+)\}", text):
-        key = m.group(1).strip()
-        pos = m.end()
-        outer, _ = _read_brace_group(text, pos)
-        if outer is None:
-            continue
-        num, _ = _read_brace_group(outer.lstrip(), 0)
-        if num is not None:
-            clean_num = num.strip()
-            if clean_num:
-                labels[key] = clean_num
-
-    for m in re.finditer(r"\\bibcite\{([^}]+)\}", text):
-        key = m.group(1).strip()
-        lbl, _ = _read_brace_group(text, m.end())
-        if lbl is not None:
-            clean_lbl = re.sub(r"\\[a-zA-Z]+\{([^}]*)\}", r"\1", lbl).strip()
-            if clean_lbl:
-                citations[key] = clean_lbl
-
-    return labels, citations
-
-
-def _parse_bibitems(text: str) -> dict[str, str]:
-    """Extract citekey->label from \\bibitem[opt]{key} or sequential \\bibitem{key}."""
-    citations: dict[str, str] = {}
-    counter = 0
-    # Match \bibitem with optional [...] (supporting one level of nested braces) and {key}
-    pat = re.compile(r"\\bibitem\s*(?:\[([^\]]*)\])?\s*\{([^}]+)\}")
-    for m in pat.finditer(text):
-        counter += 1
-        opt = m.group(1)
-        key = m.group(2).strip()
-        if not key:
-            continue
-        if opt is not None and opt.strip():
-            # Clean simple TeX wrappers inside optional bibitem label, e.g. \textsc{...} or braces
-            clean_opt = re.sub(r"\\[a-zA-Z]+\{([^}]*)\}", r"\1", opt)
-            clean_opt = clean_opt.replace("{", "").replace("}", "").strip()
-            citations[key] = clean_opt or str(counter)
-        else:
-            citations[key] = str(counter)
-    return citations
-
-
-def _split_top_level_align_rows(env_body: str) -> list[str]:
-    """Split a multi-line equation body on top-level `\\\\`, ignoring nested \\begin...\\end."""
-    rows: list[str] = []
-    buf: list[str] = []
-    nest_depth = 0
-    i = 0
-    n = len(env_body)
-    while i < n:
-        if env_body.startswith(r"\begin{", i):
-            nest_depth += 1
-            buf.append(r"\begin{")
-            i += 7
-            continue
-        if env_body.startswith(r"\end{", i):
-            nest_depth = max(0, nest_depth - 1)
-            buf.append(r"\end{")
-            i += 5
-            continue
-        if nest_depth == 0 and env_body.startswith(r"\\", i):
-            # Preserve optional spacing arg like \\[4pt] or \\*
-            j = i + 2
-            if j < n and env_body[j] == "*":
-                j += 1
-            if j < n and env_body[j] == "[":
-                end_br = env_body.find("]", j)
-                if end_br != -1:
-                    j = end_br + 1
-            buf.append(env_body[i:j])
-            rows.append("".join(buf))
-            buf = []
-            i = j
-            continue
-        buf.append(env_body[i])
-        i += 1
-    if buf:
-        rows.append("".join(buf))
-    return rows
-
-
-def _extract_intertext_stripped(row: str) -> str:
-    """Remove \\intertext{...} / \\shortintertext{...} blocks from a row when checking math content."""
-    out = row
-    for cmd in (r"\shortintertext", r"\intertext"):
-        idx = out.find(cmd)
-        while idx != -1:
-            brace_pos = out.find("{", idx + len(cmd))
-            if brace_pos == -1:
-                break
-            _, end_pos = _read_brace_group(out, brace_pos)
-            if end_pos == brace_pos:
-                break
-            out = out[:idx] + out[end_pos:]
-            idx = out.find(cmd)
-    return out
-
-
-def _infer_tex_labels_from_source(tex_text: str) -> tuple[dict[str, str], list[str]]:
-    """Deterministically infer equation and section numbers from .tex without inventing ambiguous theorem counters."""
-    uncommented = _strip_tex_comments(tex_text)
-    eq_within_sec = bool(
-        re.search(r"\\numberwithin\{equation\}\{section\}", uncommented)
-        or re.search(r"\\@addtoreset\{equation\}\{section\}", uncommented)
-    )
-
-    doc_match = re.search(r"\\begin\{document\}", uncommented)
-    body = uncommented[doc_match.end() :] if doc_match else uncommented
-
-    all_labels_in_body = [m.group(1).strip() for m in re.finditer(r"\\label\{([^}]+)\}", body)]
-    labels: dict[str, str] = {}
-
-    sec_num = 0
-    subsec_num = 0
-    eq_num = 0
-
-    def _fmt_eq() -> str:
-        return f"{sec_num}.{eq_num}" if (eq_within_sec and sec_num > 0) else str(eq_num)
-
-    token_re = re.compile(
-        r"\\(?P<sec>section|subsection)(?P<star>\*?)\s*(?:\[[^\]]*\])?\s*\{"
-        r"|\\begin\{(?P<env>equation|align|gather|multline|eqnarray)\}",
-    )
-
-    pos = 0
-    while True:
-        m = token_re.search(body, pos)
-        if not m:
-            break
-        if m.group("sec"):
-            kind = m.group("sec")
-            starred = bool(m.group("star"))
-            _, after_title = _read_brace_group(body, m.end() - 1)
-            if not starred:
-                if kind == "section":
-                    sec_num += 1
-                    subsec_num = 0
-                    if eq_within_sec:
-                        eq_num = 0
-                    cur_sec_lbl = str(sec_num)
-                else:
-                    subsec_num += 1
-                    cur_sec_lbl = f"{sec_num}.{subsec_num}"
-                # Capture immediate \label{...} right after \section{...} / \subsection{...}
-                m_lbl = re.match(r"\s*\\label\{([^}]+)\}", body[after_title : after_title + 120])
-                if m_lbl:
-                    labels[m_lbl.group(1).strip()] = cur_sec_lbl
-            pos = max(after_title, m.end())
-            continue
-
-        env = m.group("env")
-        end_tag = f"\\end{{{env}}}"
-        end_idx = body.find(end_tag, m.end())
-        if end_idx == -1:
-            pos = m.end()
-            continue
-
-        env_body = body[m.end() : end_idx]
-        if env in ("equation", "multline"):
-            has_notag = bool(re.search(r"\\(?:nonumber|notag)(?![A-Za-z])", env_body))
-            m_tag = re.search(r"\\tag\*?\{([^}]+)\}", env_body)
-            if m_tag:
-                num_str = m_tag.group(1).strip()
-                for ml in re.finditer(r"\\label\{([^}]+)\}", env_body):
-                    labels[ml.group(1).strip()] = num_str
-            elif not has_notag:
-                eq_num += 1
-                num_str = _fmt_eq()
-                for ml in re.finditer(r"\\label\{([^}]+)\}", env_body):
-                    labels[ml.group(1).strip()] = num_str
-        else:
-            # Multi-line numbered environment (align, gather, eqnarray)
-            rows = _split_top_level_align_rows(env_body)
-            for row in rows:
-                math_part = _extract_intertext_stripped(row)
-                # Skip trailing empty content after final \\
-                cleaned_row = re.sub(r"\\\\\*?(?:\[[^\]]*\])?", "", math_part).strip()
-                if not cleaned_row:
-                    continue
-                has_notag = bool(re.search(r"\\(?:nonumber|notag)(?![A-Za-z])", math_part))
-                m_tag = re.search(r"\\tag\*?\{([^}]+)\}", math_part)
-                if m_tag:
-                    num_str = m_tag.group(1).strip()
-                    for ml in re.finditer(r"\\label\{([^}]+)\}", math_part):
-                        labels[ml.group(1).strip()] = num_str
-                elif not has_notag:
-                    eq_num += 1
-                    num_str = _fmt_eq()
-                    for ml in re.finditer(r"\\label\{([^}]+)\}", math_part):
-                        labels[ml.group(1).strip()] = num_str
-
-        pos = end_idx + len(end_tag)
-
-    unresolved = [lbl for lbl in dict.fromkeys(all_labels_in_body) if lbl not in labels]
-    return labels, unresolved
+# Backwards-compatible aliases re-exported from stdlib-only math2md.tex_preprocess
+_strip_tex_comments = _tex_pp.strip_tex_comments
+_parse_bib_file = _tex_pp.parse_bib_file
+_discover_bib_files = _tex_pp.discover_bib_files
+_discover_single_companion = _tex_pp.discover_single_companion
+_read_brace_group = _tex_pp.read_brace_group
+_parse_aux_file = _tex_pp.parse_aux_file
+_parse_bibitems = _tex_pp.parse_bibitems
+_split_top_level_align_rows = _tex_pp.split_top_level_align_rows
+_infer_tex_labels_from_source = _tex_pp.infer_tex_labels_from_source
 
 
 def build_tex_ref_map(
@@ -860,199 +379,35 @@ def build_tex_ref_map(
     aux_path: Path | None = None,
     bbl_path: Path | None = None,
     bib_path: Path | None = None,
+    compile_aux: bool = False,
+    scratch_dir: Path | None = None,
 ) -> TexRefMap:
     """Build deterministic global label & citation map from .aux, .bbl, .bib, and/or .tex."""
-    resolved_aux = _discover_single_companion(main_tex, ".aux", aux_path)
-    resolved_bbl = _discover_single_companion(main_tex, ".bbl", bbl_path)
-    tex_text = main_tex.read_text(encoding="utf-8", errors="ignore")
-
-    aux_labels, aux_cites = _parse_aux_file(resolved_aux) if resolved_aux else ({}, {})
-
-    labels: dict[str, str] = {}
-    unresolved_labels: list[str] = []
-    ref_map_source: Literal["aux_exact", "tex_inferred", "none"] = "none"
-
-    if aux_labels:
-        labels = aux_labels
-        ref_map_source = "aux_exact"
-        all_lbls = [
-            m.group(1).strip()
-            for m in re.finditer(r"\\label\{([^}]+)\}", _strip_tex_comments(tex_text))
-        ]
-        unresolved_labels = [lbl for lbl in dict.fromkeys(all_lbls) if lbl not in labels]
-    else:
-        inferred, unresolved_labels = _infer_tex_labels_from_source(tex_text)
-        if inferred:
-            labels = inferred
-            ref_map_source = "tex_inferred"
-
-    citations: dict[str, str] = {}
-    bib_source: Literal["aux_exact", "bbl", "bib", "tex_thebibliography", "none"] = "none"
-    if aux_cites and not (bbl_path is not None and aux_path is None):
-        citations = aux_cites
-        bib_source = "aux_exact"
-    elif resolved_bbl is not None and resolved_bbl.is_file():
-        bbl_cites = _parse_bibitems(resolved_bbl.read_text(encoding="utf-8", errors="ignore"))
-        if bbl_cites:
-            citations = bbl_cites
-            bib_source = "bbl"
-    if not citations and bib_path is None and r"\begin{thebibliography}" in tex_text:
-        bib_start = tex_text.find(r"\begin{thebibliography}")
-        tex_cites = _parse_bibitems(tex_text[bib_start:])
-        if tex_cites:
-            citations = tex_cites
-            bib_source = "tex_thebibliography"
-    if not citations:
-        bib_files = _discover_bib_files(main_tex, tex_text, bib_path)
-        merged_bib: dict[str, str] = {}
-        for bf in bib_files:
-            for k, v in _parse_bib_file(bf).items():
-                merged_bib.setdefault(k, v)
-        if merged_bib:
-            citations = merged_bib
-            bib_source = "bib"
-    if not citations and r"\begin{thebibliography}" in tex_text:
-        bib_start = tex_text.find(r"\begin{thebibliography}")
-        tex_cites = _parse_bibitems(tex_text[bib_start:])
-        if tex_cites:
-            citations = tex_cites
-            bib_source = "tex_thebibliography"
-
-    return TexRefMap(
+    ref_map, _analysis, _warnings = _tex_pp.build_tex_ref_map(
+        main_tex,
         citekey=citekey,
-        main_tex=str(main_tex),
-        ref_map_source=ref_map_source,
-        bib_source=bib_source,
-        generated_at=utc_now_iso(),
-        pipeline_version=PIPELINE_VERSION,
-        labels=labels,
-        citations=citations,
-        unresolved_labels=unresolved_labels,
+        aux_path=aux_path,
+        bbl_path=bbl_path,
+        bib_path=bib_path,
+        compile_aux=compile_aux,
+        scratch_dir=scratch_dir,
     )
+    return ref_map
 
 
 def _rewrite_tex_with_ref_map(tex_text: str, ref_map: TexRefMap) -> str:
-    """Rewrite resolved \\label/\\eqref/\\ref on a temporary copy for Pandoc (never alters original .tex).
-
-    Leaves \\cite untouched here so Pandoc does not escape literal `[...]` brackets;
-    citations `[@...]` are resolved deterministically right after Pandoc.
-    """
-    if not ref_map.labels:
-        return tex_text
-
-    labels = ref_map.labels
-    doc_match = re.search(r"\\begin\{document\}", tex_text)
-    preamble = tex_text[: doc_match.end()] if doc_match else ""
-    body = tex_text[doc_match.end() :] if doc_match else tex_text
-
-    # 1. Inside numbered equation environments, turn resolved \label{k} -> \tag{num} (unless \tag already present)
-    env_pat = re.compile(
-        r"(\\begin\{(equation|align|gather|multline|eqnarray)\})(.*?)(\\end\{\2\})",
-        re.DOTALL,
-    )
-
-    def _inject_tags_in_env(m: re.Match[str]) -> str:
-        open_tok, env_name, inner, close_tok = m.group(1), m.group(2), m.group(3), m.group(4)
-
-        def _rewrite_segment(seg: str) -> str:
-            has_tag = bool(re.search(r"\\tag\*?\{", seg))
-            tagged_once = has_tag
-
-            def _lbl_sub(lm: re.Match[str]) -> str:
-                nonlocal tagged_once
-                k = lm.group(1).strip()
-                if k in labels:
-                    if not tagged_once:
-                        tagged_once = True
-                        return f"\\tag{{{labels[k]}}}"
-                    return ""
-                return lm.group(0)
-
-            return re.sub(r"\\label\{([^}]+)\}", _lbl_sub, seg)
-
-        if env_name in ("equation", "multline"):
-            new_inner = _rewrite_segment(inner)
-        else:
-            rows = _split_top_level_align_rows(inner)
-            new_inner = "".join(_rewrite_segment(r) for r in rows)
-        return open_tok + new_inner + close_tok
-
-    body = env_pat.sub(_inject_tags_in_env, body)
-
-    # 2. Replace resolved \eqref{k} -> (num) and \ref{k} -> num (skipping comment lines)
-    def _rewrite_refs_line(line: str) -> str:
-        parts = re.split(r"(?<!\\)%", line, maxsplit=1)
-        code = parts[0]
-        comment = ("%" + parts[1]) if len(parts) > 1 else ""
-        code = re.sub(
-            r"\\eqref\{([^}]+)\}",
-            lambda m: f"({labels[m.group(1).strip()]})"
-            if m.group(1).strip() in labels
-            else m.group(0),
-            code,
-        )
-        code = re.sub(
-            r"\\ref\{([^}]+)\}",
-            lambda m: labels[m.group(1).strip()]
-            if m.group(1).strip() in labels
-            else m.group(0),
-            code,
-        )
-        return code + comment
-
-    body = "\n".join(_rewrite_refs_line(ln) for ln in body.splitlines())
-    return preamble + body
+    """Rewrite resolved labels/counters/tags on a temporary copy for Pandoc (never alters original .tex)."""
+    rewritten, _placeholders = _tex_pp.rewrite_tex_for_pandoc(tex_text, ref_map)
+    return rewritten
 
 
-def _postprocess_pandoc_markdown(md_text: str, ref_map: TexRefMap) -> str:
-    """Resolve Pandoc citation brackets `[@Key ...]` and clean residual Pandoc ref-link wrappers."""
-    labels = ref_map.labels
-    citations = ref_map.citations
-
-    # 1. Clean Pandoc cross-ref links: [\[key\]](#key){reference-type="eqref" reference="key"}
-    def _clean_ref_link(m: re.Match[str]) -> str:
-        inner_txt = m.group(1).strip()
-        target_key = m.group(2).strip()
-        ref_type = (m.group(3) or "").strip().lower()
-        if target_key in labels:
-            num = labels[target_key]
-            return f"({num})" if ref_type == "eqref" else num
-        # If Pandoc already numbered a theorem/section ref (e.g. [17](#t:main){reference-type="ref"})
-        if inner_txt != target_key and re.fullmatch(r"[A-Za-z0-9.]+", inner_txt):
-            return f"({inner_txt})" if ref_type == "eqref" else inner_txt
-        return f"({target_key})" if ref_type == "eqref" else f"[{target_key}]"
-
-    md_text = _PANDOC_REF_LINK_RE.sub(_clean_ref_link, md_text)
-
-    # 2. Resolve Pandoc citeproc brackets [@Key], [@Key1; @Key2], [@Key Theorem 2]
-    # Uses verified labels from ref_map.citations when present; otherwise deterministically
-    # strips Pandoc '@' syntax ([@Key note] -> [Key, note]) without ever inventing numbers.
-    def _resolve_cite_group(m: re.Match[str]) -> str:
-        inner = m.group(1)
-        entries = [e.strip() for e in inner.split(";")]
-        resolved_entries: list[str] = []
-        for entry in entries:
-            me = re.match(r"^([^@]*?)@([A-Za-z0-9_.:+-]+)(.*)$", entry)
-            if not me:
-                return m.group(0)
-            prefix = me.group(1).strip()
-            ckey = me.group(2)
-            note = me.group(3).strip()
-            # Guard against email-like strings such as [user@domain.com]
-            if prefix and not re.search(r"(?:^|\s)(?:see|cf\.?|e\.g\.?,?|compare|also)\s*$", prefix, re.IGNORECASE):
-                return m.group(0)
-            lbl = citations.get(ckey, ckey)
-            if note:
-                sep = "" if note.startswith((",", ";", ".", ":")) else ", "
-                body_part = f"{lbl}{sep}{note}"
-            else:
-                body_part = lbl
-            resolved_entries.append(f"{prefix} {body_part}".strip() if prefix else body_part)
-        return "[" + "; ".join(resolved_entries) + "]"
-
-    md_text = _PANDOC_CITE_BRACKET_RE.sub(_resolve_cite_group, md_text)
-
-    return md_text
+def _postprocess_pandoc_markdown(
+    md_text: str,
+    ref_map: TexRefMap,
+    placeholders: _tex_pp.RewritePlaceholders | None = None,
+) -> str:
+    """Resolve placeholders, Pandoc citation brackets `[@Key ...]`, and residual ref-link wrappers."""
+    return _tex_pp.postprocess_pandoc_markdown(md_text, ref_map, placeholders=placeholders)
 
 
 def extract_via_tex(
@@ -1065,30 +420,35 @@ def extract_via_tex(
     aux_path: Path | None = None,
     bbl_path: Path | None = None,
     bib_path: Path | None = None,
+    compile_aux: bool = False,
 ) -> tuple[str, dict[str, str | int | float | bool | None], list[str]]:
     scratch_dir = (work_root / "stage1_tex_build").resolve()
     scratch_dir.mkdir(parents=True, exist_ok=True)
     main_tex = _locate_main_tex(tex_source, scratch_dir).resolve()
     warnings: list[str] = []
 
-    ref_map = build_tex_ref_map(
+    ref_map, analysis, aux_warnings = _tex_pp.build_tex_ref_map(
         main_tex,
         citekey=citekey or work_root.name,
         aux_path=aux_path,
         bbl_path=bbl_path,
         bib_path=bib_path,
+        compile_aux=compile_aux,
+        scratch_dir=scratch_dir,
     )
+    warnings.extend(aux_warnings)
     ref_map_path = (work_root / "tex_ref_map.json").resolve()
     write_json(ref_map_path, ref_map.to_dict())
 
     # Prepare a temporary rewritten .tex copy inside scratch_dir so original .tex is never touched
-    tex_for_converter = main_tex
-    if ref_map.labels:
-        orig_text = main_tex.read_text(encoding="utf-8", errors="ignore")
-        rewritten = _rewrite_tex_with_ref_map(orig_text, ref_map)
+    orig_text = main_tex.read_text(encoding="utf-8", errors="ignore")
+    rewritten, placeholders = _tex_pp.rewrite_tex_for_pandoc(orig_text, ref_map, analysis=analysis)
+    if rewritten != orig_text:
         resolved_tex_copy = scratch_dir / f"resolved_{main_tex.name}"
         resolved_tex_copy.write_text(rewritten, encoding="utf-8", newline="\n")
         tex_for_converter = resolved_tex_copy
+    else:
+        tex_for_converter = main_tex
 
     pandoc_bin = shutil.which("pandoc")
     latexml_bin = shutil.which("latexmlc") or shutil.which("latexml")
@@ -1130,7 +490,9 @@ def extract_via_tex(
             raise SystemExit(f"pandoc failed (exit={proc.returncode}):\n{proc.stderr}")
         if proc.stderr.strip():
             warnings.append(f"pandoc_stderr: {proc.stderr.strip()[:300]}")
-        raw_md = _postprocess_pandoc_markdown(out_md.read_text(encoding="utf-8"), ref_map)
+        raw_md = _postprocess_pandoc_markdown(
+            out_md.read_text(encoding="utf-8"), ref_map, placeholders=placeholders
+        )
     elif chosen == "latexml":
         if not latexml_bin:
             raise SystemExit("`latexml` / `latexmlc` not found in PATH.")
@@ -1157,7 +519,9 @@ def extract_via_tex(
             )
             if p2.returncode != 0:
                 raise SystemExit(f"pandoc HTML->MD failed: {p2.stderr}")
-            raw_md = _postprocess_pandoc_markdown(out_md.read_text(encoding="utf-8"), ref_map)
+            raw_md = _postprocess_pandoc_markdown(
+                out_md.read_text(encoding="utf-8"), ref_map, placeholders=placeholders
+            )
         else:
             raw_md = out_html.read_text(encoding="utf-8", errors="replace")
             warnings.append("latexml_without_pandoc: raw HTML emitted; inspect before Stage 2.")
@@ -1180,6 +544,7 @@ def extract_via_tex(
         "ref_map_source": ref_map.ref_map_source,
         "bib_source": ref_map.bib_source,
         "ref_map_path": str(ref_map_path),
+        "compile_aux": bool(compile_aux),
         "resolved_labels_count": len(ref_map.labels),
         "resolved_citations_count": len(ref_map.citations),
     }
@@ -1618,7 +983,8 @@ def run_stage1(args: argparse.Namespace) -> Stage1ExtractionLog | None:
     pdf_path: Path | None = Path(raw_source_pdf) if raw_source_pdf else None
     has_pdf = bool(pdf_path is not None and pdf_path.is_file())
     selected_pages: list[int] = list(manifest["selected_pages"])
-    total_pages: int = int(manifest["total_pages"])
+    raw_total_pages = manifest.get("total_pages")
+    total_pages: int | None = int(raw_total_pages) if raw_total_pages is not None else None
     scan_tier: str = str(manifest["scan_tier"])
     layout_path = work_root / "page_layout.json"
 
@@ -1691,9 +1057,14 @@ def run_stage1(args: argparse.Namespace) -> Stage1ExtractionLog | None:
     dpi = args.dpi if args.dpi else (400 if scan_tier == "C" else 300)
     batch_size = args.batch_size if args.batch_size else (1 if scan_tier == "C" else 2)
 
+    pages_summary = (
+        f"{len(selected_pages)}/{total_pages}"
+        if total_pages is not None
+        else "unpaginated (tex_source)"
+    )
     print(
         f"[stage1_extract] citekey={args.citekey} backend={backend} "
-        f"tier={scan_tier} pages={len(selected_pages)}/{total_pages}"
+        f"tier={scan_tier} pages={pages_summary}"
     )
 
     pages_dir = work_root / "pages"
@@ -1755,12 +1126,13 @@ def run_stage1(args: argparse.Namespace) -> Stage1ExtractionLog | None:
             aux_path=aux_file,
             bbl_path=bbl_file,
             bib_path=bib_file,
+            compile_aux=bool(getattr(args, "compile_aux", False)),
         )
     elif backend == "mineru":
         assert pdf_path is not None
         output_md_text, tool_details, warnings = extract_via_mineru(
             pdf_path=pdf_path,
-            total_pages=total_pages,
+            total_pages=total_pages if total_pages is not None else len(selected_pages),
             selected_pages=selected_pages,
             work_root=work_root,
             mineru_cmd=args.mineru_cmd,
@@ -1901,6 +1273,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--aux", default=None, help="Optional companion .aux file for exact label/citation numbers.")
     p.add_argument("--bbl", default=None, help="Optional companion .bbl file for exact bibliography citation labels.")
     p.add_argument("--bib", default=None, help="Optional companion .bib file for deterministic author-year citation labels.")
+    p.add_argument(
+        "--compile-aux",
+        action="store_true",
+        help="Opt-in: run a sandboxed pdflatex draft pass (-no-shell-escape) to generate exact .aux ground truth when no .aux is present (falls back to deterministic TeX parsing on failure).",
+    )
     p.add_argument(
         "--tex-tool",
         choices=["auto", "pandoc", "latexml"],
